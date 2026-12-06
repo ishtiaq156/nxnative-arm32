@@ -89,3 +89,7 @@ python3 -m unittest discover -s dm/tools/tests -p 'test_nsp_mac_app.py' -v
 ```
 
 Some tests are skipped when external fixture binaries are unavailable. Use an isolated save when comparing a new app with an earlier build.
+
+### Optional ARM32 object-registry lock
+
+`DM_ARM32_OBJECT_MUTEX=1` selects the recursive Apple unfair-lock implementation for the native-object registry. It preserves the existing lock scopes, native object type/lifetime checks and nested adapter acquisitions. The default remains the standard recursive mutex. Compare frame pacing on the target game before enabling it in a packaged build; the authored object-mutex stress test covers recursion, exclusivity, independent locks and host-thread turnover.

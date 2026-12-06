@@ -2,6 +2,7 @@
 // stop with their actual SVC number and guest PC; they are never successful stubs.
 #include "runtime.h"
 #include "guest_memory_lock.h"
+#include "object_mutex.h"
 #include "core_turn_queue.h"
 #include "core_executor.h"
 #include "audio_command_layout.h"
@@ -378,7 +379,8 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
             else{{std::lock_guard lock(queue.mutex);queue.serving++;}queue.changed.notify_all();}
         }
     };
-    GuestMemoryMutex memory_mutex;std::recursive_mutex object_mutex;
+    GuestMemoryMutex memory_mutex;
+    ObjectMutex object_mutex{getenv("DM_ARM32_OBJECT_MUTEX") && !strcmp(getenv("DM_ARM32_OBJECT_MUTEX"),"1")};
     using DirectPages=std::array<uint8_t*,1u<<20>;
     std::unique_ptr<DirectPages> direct_reads,direct_writes;
     std::mutex direct_pages_mutex;std::atomic<u64> direct_generation{0};std::atomic<u64> direct_rebuilds{0};
@@ -559,7 +561,7 @@ public:
         auto& runtime=*static_cast<Runtime*>(user);
         if(runtime.thread().executing)throw std::runtime_error("ARM32 inline command unexpectedly invoked guest allocation callback");
         u32 guest=runtime.nvn_guest_object(buffer);
-        CommandCallback callback;{std::lock_guard<std::recursive_mutex> lock(runtime.object_mutex);callback=runtime.command_callbacks.at(guest);}
+        CommandCallback callback;{std::lock_guard<ObjectMutex> lock(runtime.object_mutex);callback=runtime.command_callbacks.at(guest);}
         if(size>UINT32_MAX)throw std::runtime_error("ARM32 command callback size exceeds ABI");
         runtime.guest_call_at(callback.function,{guest,u32(event),u32(size),callback.data});
     }
@@ -593,14 +595,14 @@ public:
         return callback_runtime->guest_callback("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE",{callback_runtime->guest_address(ev),0,0,0});
     }
     u32 object_token(void* value,const std::string& kind){
-        std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        std::lock_guard<ObjectMutex> lock(object_mutex);
         if(!value)return 0;
         for(auto& [token,o]:native_objects)if(o.pointer==value && o.kind==kind)return token;
         if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 native-object token space exhausted");
         u32 token=next_object;next_object+=16;native_objects.emplace(token,NativeObject{value,kind});return token;
     }
     void* native_object(u32 token,const std::string& kind){
-        std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        std::lock_guard<ObjectMutex> lock(object_mutex);
         auto it=native_objects.find(token);
         if(it==native_objects.end() || it->second.kind!=kind)throw std::runtime_error("invalid ARM32 native object: "+kind+" "+hex(token));
         return it->second.pointer;
@@ -905,7 +907,7 @@ public:
         return false;
     }
     u32 nvn_function(const std::string& name,void* function){
-        std::lock_guard<GuestMemoryMutex> memory_lock(memory_mutex);std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        std::lock_guard<GuestMemoryMutex> memory_lock(memory_mutex);std::lock_guard<ObjectMutex> lock(object_mutex);
         if(!function)return 0;
         for(size_t i=0;i<nvn_functions.size();i++)if(nvn_functions[i].name==name)return NvnCallBase+8*i;
         if(nvn_functions.size()>=8192)throw std::runtime_error("ARM32 NVN function table exhausted");
@@ -929,7 +931,7 @@ public:
         // objects by value, including a zero-initialized destination before use.
         if(kind=="texture")return pointer(guest,0x80,true);
         if(kind=="sampler")return pointer(guest,0x30,true);
-        pointer(guest,4,true);std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=nvn_objects.find(guest);
+        pointer(guest,4,true);std::lock_guard<ObjectMutex> lock(object_mutex);auto it=nvn_objects.find(guest);
         if(create)++nvn_object_generation;
         if(it==nvn_objects.end()){
             if(!create)throw std::runtime_error("ARM32 NVN object not initialized: "+std::string(kind));
@@ -953,7 +955,7 @@ public:
         // backing while a cached map query uses it. These adapters do not call
         // guest code. Acquire metadata before the registry, as CPU readers do.
         std::optional<GuestMemoryRead> metadata;
-        std::unique_lock<std::recursive_mutex> objects;
+        std::unique_lock<ObjectMutex> objects;
         CpuMapMutation(Runtime& r):objects(r.object_mutex,std::defer_lock){
             if(r.cached_cpu_maps){if(!r.thread().executing)metadata.emplace(r.memory_mutex);objects.lock();}
         }
@@ -973,7 +975,7 @@ public:
         // This entry is only used inside Run, with its metadata read lock held.
         // Keep the registry guard through the native query and reverse lookup:
         // a Finalize/reinitialize cannot retire cached object storage in use.
-        std::lock_guard<std::recursive_mutex> objects(object_mutex);
+        std::lock_guard<ObjectMutex> objects(object_mutex);
         report_nvn(entry);
         u64 mappings=memory_mutex.generation();
         if(cache.mappings!=mappings || cache.objects!=nvn_object_generation || cache.guest!=r[0]){
@@ -1004,7 +1006,7 @@ public:
         ++nvn_object_generation;
     }
     u32 nvn_guest_object(const void* pointer){
-        std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        std::lock_guard<ObjectMutex> lock(object_mutex);
         if(!pointer)return 0;
         auto it=nvn_object_addresses.find(pointer);
         if(it!=nvn_object_addresses.end())return it->second;
@@ -1055,7 +1057,7 @@ public:
         auto& r=regs();
             try{
                 auto& binding=ServiceBindings[i];auto fn=service_functions[i];
-                bool report;{std::lock_guard<std::recursive_mutex> lock(object_mutex);report=verbose_trace||!service_printed[i];service_printed[i]=true;}
+                bool report;{std::lock_guard<ObjectMutex> lock(object_mutex);report=verbose_trace||!service_printed[i];service_printed[i]=true;}
                 if(report)log(std::string("ARM32 -> NXNative ")+binding.name);
                 switch(binding.adapter){
                 case ServiceAdapter::MemoryCopy:case ServiceAdapter::MemoryMove:
@@ -1215,7 +1217,7 @@ public:
                     u32 rc=binding.adapter==ServiceAdapter::UserOpenUid?
                         reinterpret_cast<u32(*)(void*,const void*)>(fn)(handle.data(),pointer(r[1],16,false)):
                         reinterpret_cast<u32(*)(void*)>(fn)(handle.data());
-                    if(attempt?rc!=0:rc==0){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                    if(attempt?rc!=0:rc==0){u32 token;{std::lock_guard<ObjectMutex> lock(object_mutex);
                         if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
                         token=next_object;next_object+=16;user_handles.emplace(token,handle);}
                         write<u64>(out,handle[0]);write<u64>(out+8,handle[1]);write<u32>(out+16,token);}
@@ -1229,7 +1231,7 @@ public:
                 case ServiceAdapter::UserClose:{
                     pointer(r[0],20,false);u32 token=read<u32>(r[0]+16);
                     std::array<u64,3> handle{};bool found=false;
-                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=user_handles.find(token);
+                    {std::lock_guard<ObjectMutex> lock(object_mutex);auto it=user_handles.find(token);
                      if(it!=user_handles.end() && it->second[0]==read<u64>(r[0]) && it->second[1]==read<u64>(r[0]+8)){
                         handle=it->second;user_handles.erase(it);found=true;}}
                     if(found)reinterpret_cast<void(*)(const void*)>(fn)(handle.data());break;
@@ -1246,7 +1248,7 @@ public:
                 case ServiceAdapter::FileOpen:{
                     u32 out=r[0];pointer(out,4,true);auto path=string(r[1]);u64 handle=0;
                     u32 rc=reinterpret_cast<u32(*)(u64*,const char*,int)>(fn)(&handle,path.c_str(),r[2]);
-                    if(!rc){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                    if(!rc){u32 token;{std::lock_guard<ObjectMutex> lock(object_mutex);
                         if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
                         token=next_object;next_object+=16;file_handles.emplace(token,handle);}write<u32>(out,token);}
                     r[0]=rc;break;
@@ -1259,9 +1261,9 @@ public:
                     bool exact=binding.adapter==ServiceAdapter::FileReadExact,close=binding.adapter==ServiceAdapter::FileClose;
                     bool first=exact||close||binding.adapter==ServiceAdapter::FileWrite||binding.adapter==ServiceAdapter::FileSetSize||binding.adapter==ServiceAdapter::FileFlush;
                     u32 token=r[first?0:1];u64 handle;
-                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=file_handles.find(token);
+                    {std::lock_guard<ObjectMutex> lock(object_mutex);auto it=file_handles.find(token);
                         if(it==file_handles.end())throw std::runtime_error("invalid ARM32 file handle "+hex(token));handle=it->second;}
-                    if(close){reinterpret_cast<void(*)(u64)>(fn)(handle);std::lock_guard<std::recursive_mutex> lock(object_mutex);file_handles.erase(token);}
+                    if(close){reinterpret_cast<void(*)(u64)>(fn)(handle);std::lock_guard<ObjectMutex> lock(object_mutex);file_handles.erase(token);}
                     else if(binding.adapter==ServiceAdapter::FileFlush)r[0]=reinterpret_cast<u32(*)(u64)>(fn)(handle);
                     else if(binding.adapter==ServiceAdapter::FileSetSize)r[0]=reinterpret_cast<u32(*)(u64,int64_t)>(fn)(handle,u64(r[2])|(u64(r[3])<<32));
                     else if(binding.adapter==ServiceAdapter::FileWrite){
@@ -1282,7 +1284,7 @@ public:
                 case ServiceAdapter::DirectoryOpen:{
                     u32 out=r[0];pointer(out,4,true);auto path=string(r[1]);u64 handle=0;
                     u32 rc=reinterpret_cast<u32(*)(u64*,const char*,int)>(fn)(&handle,path.c_str(),r[2]);
-                    if(!rc){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                    if(!rc){u32 token;{std::lock_guard<ObjectMutex> lock(object_mutex);
                         if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
                         token=next_object;next_object+=16;directory_handles.emplace(token,handle);}write<u32>(out,token);}
                     r[0]=rc;break;
@@ -1292,9 +1294,9 @@ public:
                     bool count=binding.adapter==ServiceAdapter::DirectoryCount;
                     u32 token=r[close?0:count?1:2];u64 handle=0;
                     if(close && !token)break;
-                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=directory_handles.find(token);
+                    {std::lock_guard<ObjectMutex> lock(object_mutex);auto it=directory_handles.find(token);
                         if(it==directory_handles.end())throw std::runtime_error("invalid ARM32 directory handle "+hex(token));handle=it->second;}
-                    if(close){reinterpret_cast<void(*)(u64)>(fn)(handle);std::lock_guard<std::recursive_mutex> lock(object_mutex);directory_handles.erase(token);}
+                    if(close){reinterpret_cast<void(*)(u64)>(fn)(handle);std::lock_guard<ObjectMutex> lock(object_mutex);directory_handles.erase(token);}
                     else if(count){auto* out=pointer(r[0],8,true);r[0]=reinterpret_cast<u32(*)(void*,u64)>(fn)(out,handle);}
                     else{
                         // DirectoryEntry has the same 0x310-byte ABI on A32 and A64;
@@ -1351,7 +1353,7 @@ public:
                     r[0]=reinterpret_cast<u32(*)(void*,int)>(fn)(native_object(r[0],"layer"),r[1]);break;
                 case ServiceAdapter::ViReleaseLayer:case ServiceAdapter::ViReleaseDisplay:{
                     u32 token=r[0];auto* object=native_object(token,binding.adapter==ServiceAdapter::ViReleaseLayer?"layer":"display");
-                    reinterpret_cast<void(*)(void*)>(fn)(object);{std::lock_guard<std::recursive_mutex> lock(object_mutex);native_objects.erase(token);}break;
+                    reinterpret_cast<void(*)(void*)>(fn)(object);{std::lock_guard<ObjectMutex> lock(object_mutex);native_objects.erase(token);}break;
                 }
                 case ServiceAdapter::BufferSize2:{
                     auto* memory=pointer(r[0],r[1],true);

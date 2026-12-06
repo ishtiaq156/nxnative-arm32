@@ -7,7 +7,7 @@
 #define NV_MAP(N,...) case nvn_tag(#N): if(name!=#N)break; {auto* value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);r[0]=value?guest_address(value):0;return;}
 #define NV_OBJECT(N,...) case nvn_tag(#N): if(name!=#N)break; {r[0]=nvn_guest_object(reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__));return;}
 #define NV_FLOAT(N,...) case nvn_tag(#N): if(name!=#N)break; {float value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);memcpy(&extregs()[0],&value,4);return;}
-#define NV_FINAL(N,T,K) case nvn_tag(#N): if(name!=#N)break; {std::optional<CpuMapMutation> mutation;if constexpr(std::is_same_v<T,NVNmemoryPool> || std::is_same_v<T,NVNbuffer>)mutation.emplace(*this);u32 guest=r[0];reinterpret_cast<NVNT_##N>(fn)(nvn_typed<T>(guest,K));{std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);command_callbacks.erase(guest);}return;}
+#define NV_FINAL(N,T,K) case nvn_tag(#N): if(name!=#N)break; {std::optional<CpuMapMutation> mutation;if constexpr(std::is_same_v<T,NVNmemoryPool> || std::is_same_v<T,NVNbuffer>)mutation.emplace(*this);u32 guest=r[0];reinterpret_cast<NVNT_##N>(fn)(nvn_typed<T>(guest,K));{std::lock_guard<ObjectMutex> lock(object_mutex);retire_nvn_object(guest);command_callbacks.erase(guest);}return;}
 
 switch(tag){
 // Device setup and discovery use the same checked hash dispatch as all
@@ -40,7 +40,7 @@ case nvn_tag("nvnDeviceSetDebugLabel"):
 case nvn_tag("nvnDeviceFinalize"):
     if(name!="nvnDeviceFinalize")break;
     {u32 guest=r[0];reinterpret_cast<void(*)(void*)>(fn)(nvn_object(guest,"device",0x3000));
-     std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);return;}
+     std::lock_guard<ObjectMutex> lock(object_mutex);retire_nvn_object(guest);return;}
 
 NV_32(nvnProgramInitialize,NEW(NVNprogram,"program",0),OBJ(NVNdevice,"device",1))
 NV_FINAL(nvnProgramFinalize,NVNprogram,"program")
@@ -204,7 +204,7 @@ case nvn_tag("nvnTextureReadTexelsStrided"):
 {
     auto* texture=OBJ(NVNtexture,"texture",0);auto* view=r[1]?static_cast<const NVNtextureView*>(pointer(r[1],16,false)):nullptr;
     auto* area=static_cast<const NVNcopyRegion*>(pointer(r[2],sizeof(NVNcopyRegion),false));
-    void* get_format=nullptr;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+    void* get_format=nullptr;{std::lock_guard<ObjectMutex> lock(object_mutex);
         for(auto& f:nvn_functions)if(f.name=="nvnTextureGetFormat"){get_format=f.pointer;break;}}
     if(!get_format || !host.format_block)throw std::runtime_error("ARM32 texture transfer format query unavailable");
     int format=reinterpret_cast<NVNT_nvnTextureGetFormat>(get_format)(texture),bw=0,bh=0;
@@ -283,13 +283,13 @@ NV_FINAL(nvnCommandBufferFinalize,NVNcommandBuffer,"command buffer")
 case nvn_tag("nvnCommandBufferSetMemoryCallback"):
     if(!(name=="nvnCommandBufferSetMemoryCallback"))break;
 {
-    {std::lock_guard<std::recursive_mutex> lock(object_mutex);command_callbacks[r[0]].function=r[1];}
+    {std::lock_guard<ObjectMutex> lock(object_mutex);command_callbacks[r[0]].function=r[1];}
     reinterpret_cast<NVNT_nvnCommandBufferSetMemoryCallback>(fn)(OBJ(NVNcommandBuffer,"command buffer",0),r[1]?command_memory_callback:nullptr);return;
 }
 case nvn_tag("nvnCommandBufferSetMemoryCallbackData"):
     if(!(name=="nvnCommandBufferSetMemoryCallbackData"))break;
 {
-    {std::lock_guard<std::recursive_mutex> lock(object_mutex);command_callbacks[r[0]].data=r[1];}
+    {std::lock_guard<ObjectMutex> lock(object_mutex);command_callbacks[r[0]].data=r[1];}
     reinterpret_cast<NVNT_nvnCommandBufferSetMemoryCallbackData>(fn)(OBJ(NVNcommandBuffer,"command buffer",0),this);return;
 }
 NV_VOID(nvnCommandBufferAddCommandMemory,OBJ(NVNcommandBuffer,"command buffer",0),OBJ(NVNmemoryPool,"memory pool",1),ptrdiff_t(int32_t(r[2])),size_t(r[3]))
