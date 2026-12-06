@@ -184,6 +184,40 @@ bx lr''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0x8000040', r.stderr)
 
+    def test_horizon_subsdk_symbol_precedes_sdk_despite_cache_order(self):
+        def symbols(image, defined):
+            raw = b'duplicate_codec\0'
+            image[0x240:0x240+len(raw)] = raw
+            struct.pack_into('<IIIBBH', image, 0x420, 0x40, 0x40 if defined else 0, 8 if defined else 0, 0x12, 0, int(defined))
+            struct.pack_into('<I', image, 0x604, 3)
+            if defined:
+                # Only main exports Start, the other modules export the codec.
+                struct.pack_into('<IIIBBH', image, 0x410, 1, 0, 0, 0x10, 0, 0)
+            else:
+                struct.pack_into('<6I', image, 0x120, 17, 0x700, 18, 8, 0, 0)
+                struct.pack_into('<II', image, 0x700, 0x820, (2 << 8) | 22)
+        self.fixture('push {lr}\nmovw ip, #0x820\nmovt ip, #0x800\nldr ip, [ip]\nblx ip\npop {pc}', lambda image: symbols(image, False), name='main')
+        self.fixture('mov r0, #17\nbx lr', lambda image: symbols(image, True), name='sdk', base=0x18000000, append=True)
+        self.fixture('mov r0, #42\nbx lr', lambda image: symbols(image, True), name='subsdk0', base=0x28000000, append=True)
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
+    def test_horizon_initializes_sdk_then_subsdk_then_main(self):
+        def init(image, main):
+            struct.pack_into('<II', image, 0x120, 12, 0x40 if not main else 0x50)
+            struct.pack_into('<II', image, 0x128, 0, 0)
+            if not main:
+                struct.pack_into('<IIIBBH', image, 0x410, 1, 0, 0, 0x10, 0, 0)
+        self.fixture('push {lr}\nblx r3\nmov r0, #7\npop {pc}\nbx lr', lambda image: init(image, True), name='main', extra_seeds=(0x50,))
+        self.fixture('bx lr', lambda image: init(image, False), name='sdk', base=0x18000000, append=True)
+        self.fixture('bx lr', lambda image: init(image, False), name='subsdk0', base=0x28000000, append=True)
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(r.stderr.index('sdk: DT_INIT'), r.stderr.index('subsdk0: DT_INIT'))
+        self.assertLess(r.stderr.index('subsdk0: DT_INIT'), r.stderr.index('main: DT_INIT'))
+        self.assertIn('returned r0=0x7', r.stderr)
+
     def test_read_only_module_write_stops(self):
         self.fixture('mov r0, #0x8000000\nstr r0, [r0]\nbx lr')
         r = self.boot()

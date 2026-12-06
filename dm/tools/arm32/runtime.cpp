@@ -571,6 +571,17 @@ public:
             modules.push_back(std::move(m));
         }
         if(modules.empty())throw std::runtime_error("empty module manifest");
+        // The manifest records offline cache addresses, not Horizon's lookup
+        // order. In particular the compiler historically put sdk before subsdk0.
+        // Preserve all cached addresses but resolve main, subsdks, then sdk,
+        // just like the native loader. A subsdk may provide its own codec or
+        // allocator implementation with the same exported name as sdk.
+        std::stable_sort(modules.begin(),modules.end(),[](const Module& a,const Module& b){
+            auto rank=[](const std::string& name){return name=="main"?0:name=="sdk"?2:1;};
+            int ra=rank(a.name),rb=rank(b.name);
+            if(ra!=rb)return ra<rb;
+            return ra==1 && a.name<b.name;
+        });
         std::set<std::string> strong;
         for(auto& m:modules)for(auto& symbol:m.symbols)if(symbol.section && (symbol.info>>4)!=0){
             if((symbol.info>>4)==2){globals.emplace(symbol.name,m.base+symbol.value);}
@@ -669,7 +680,8 @@ public:
             if(event==Event::HostService){event=Event::None;if(pending_nvn)invoke_nvn(pending_service);else invoke_service(pending_service);continue;}
             if(event==Event::Initializers){
                 auto saved=regs();auto ext=extregs();auto cpsr=this->cpsr(),fpscr=this->fpscr();event=Event::None;
-                for(auto& m:modules)if(m.dynamic[12]){log(m.name+": DT_INIT");call(m.base+m.dynamic[12]);}
+                // Horizon initializes dependencies before their consumers.
+                for(auto it=modules.rbegin();it!=modules.rend();++it){auto& m=*it;if(m.dynamic[12]){log(m.name+": DT_INIT");call(m.base+m.dynamic[12]);}}
                 regs()=saved;extregs()=ext;set_cpsr(cpsr);set_fpscr(fpscr);event=Event::None;
             }
         }
