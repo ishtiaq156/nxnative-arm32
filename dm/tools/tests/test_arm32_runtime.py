@@ -62,6 +62,17 @@ class Arm32Runtime(unittest.TestCase):
         self.assertIn('returned r0=0xc', r.stderr)
         self.assertIn('module reads=0', r.stderr)
 
+    def test_diagnostic_ticks_are_preserved_across_slices(self):
+        self.fixture('mov r0, #0\nmovw r1, #4096\nloop:\nadd r0, r0, #1\nsubs r1, r1, #1\nbne loop\nbx lr')
+        for executor in ('0', '1'):
+            with self.subTest(executor=executor):
+                r = subprocess.run([RUNTIME, str(self.root)], capture_output=True,
+                                   text=True, timeout=30,
+                                   env=dict(os.environ, DM_ARM32_CORE_EXECUTOR=executor))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0x1000', r.stderr)
+                self.assertIn('ticks=12292\n', r.stderr)
+
     def test_thread_register_read(self):
         self.fixture('mrc p15, 0, r0, c13, c0, 3\nbx lr')
         r = self.boot()

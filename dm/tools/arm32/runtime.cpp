@@ -351,7 +351,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
         std::array<u32,16> registers{};std::array<u32,64> ext{};
         u32 cpsr=0x10,fpscr=0,rw=0,ro=ThreadLocalBase,stack_top=StackBase+(8<<20)-0x1000;
         std::string fault;Event event=Event::None;bool executing=false,pending_nvn=false;
-        size_t pending_service=0;u32 pending_kernel=0;u64 remaining=CpuQuantum,serial=0,last_snapshot=0;std::array<u64,2> cpu_map_calls{};unsigned call_depth=0;
+        size_t pending_service=0;u32 pending_kernel=0;u64 remaining=CpuQuantum,serial=0,last_snapshot=0,slice_ticks=0;std::array<u64,2> cpu_map_calls{};unsigned call_depth=0;
         u32 trace_poll_slices=1023;
         struct CpuMapCache{u64 mappings=0,objects=0,reverse_mappings=0;u32 guest=0,reverse_guest=0;void* object=nullptr;const void* reverse_native=nullptr;};
         std::array<CpuMapCache,2> cpu_maps{};
@@ -450,7 +450,12 @@ public:
         }
         active_cpu()->Regs()=t.registers;active_cpu()->ExtRegs()=t.ext;active_cpu()->SetCpsr(t.cpsr);active_cpu()->SetFpscr(t.fpscr);active_cpu()->SetThreadRegisters(t.rw,t.ro);
         if(t.core_index<3 && core_queues[t.core_index].previous_thread!=t.serial){active_cpu()->ClearExclusiveState();core_queues[t.core_index].previous_thread=t.serial;}
+        // Only the diagnostic total is shared. Accumulate it on the current
+        // guest context, then publish once per slice instead of per block.
+        // The remaining instruction budget is still updated on every callback.
+        t.slice_ticks=0;
         active_cpu()->ClearHalt();{GuestMemoryRead memory(memory_mutex);ensure_direct_pages();if(mapping_epoch)t.scalar_generation=memory_mutex.generation();else ++t.scalar_generation;t.executing=true;active_cpu()->Run();t.executing=false;}
+        ticks.fetch_add(t.slice_ticks,std::memory_order_relaxed);
         t.registers=active_cpu()->Regs();t.ext=active_cpu()->ExtRegs();t.cpsr=active_cpu()->Cpsr();t.fpscr=active_cpu()->Fpscr();
         auto tls=active_cpu()->ThreadRegisters();t.rw=tls[0];t.ro=tls[1];
         if(profile_memory && ++t.profile_slices%1024==0){
@@ -851,7 +856,7 @@ public:
 #undef WRITE
     void InterpreterFallback(u32 pc,size_t)override{fail("Interpreter fallback required at "+hex(pc));}
     void ExceptionRaised(u32 pc,Dynarmic::A32::Exception e)override{fail("ARM32 exception "+std::to_string(int(e))+" at "+hex(pc));}
-    void AddTicks(u64 n)override{ticks+=n;auto& remaining=thread().remaining;remaining=n>=remaining?0:remaining-n;}
+    void AddTicks(u64 n)override{auto& t=thread();t.slice_ticks+=n;t.remaining=n>=t.remaining?0:t.remaining-n;}
     u64 GetTicksRemaining()override{return thread().remaining;}
     u64 GetCNTPCT()override{return host.clock_ns()*12/625;}
     static constexpr u64 nvn_tag(std::string_view name){u64 tag=14695981039346656037ull;for(unsigned char c:name){tag^=c;tag*=1099511628211ull;}return tag;}
