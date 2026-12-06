@@ -71,6 +71,15 @@ static uint32_t texture_flags(const void*){throw std::runtime_error("invalid tex
 static void vertex_defaults(void* p){memset(p,0,16);static_cast<uint32_t*>(p)[0]=0x25;}
 static uint32_t vertex_format(const void* p){return static_cast<const uint32_t*>(p)[0];}
 static void window_defaults(void* p){*static_cast<int*>(p)=1;}
+struct ShaderDataExtFixture {uint64_t data;const void* control;uint64_t ext;};
+static uint8_t shader_program_init(void* p,const void*){if(!p)throw std::runtime_error("missing program");return 1;}
+static uint8_t shader_program_ext(void* p,int n,const ShaderDataExtFixture* stages){
+    if(!p || n!=2 || stages[0].data!=0x1122334455667788ull || !stages[0].control ||
+       *static_cast<const uint8_t*>(stages[0].control)!=0x42 || stages[0].ext!=0xf1234567u ||
+       stages[1].data!=0x8877665544332211ull || stages[1].control || stages[1].ext!=0x1234u)
+        throw std::runtime_error("extended shader ABI mismatch");
+    return 1;
+}
 static void window_active_set(void* p,int count){if(!p || (count!=2 && count!=3))throw std::runtime_error("window active texture ABI mismatch");*static_cast<int*>(p)=count;}
 static int window_active_get(const void* p){return *static_cast<const int*>(p);}
 static uint8_t window_initialize(void* p,const void* builder){if(!p || !builder)throw std::runtime_error("window initialize ABI mismatch");*static_cast<int*>(p)=*static_cast<const int*>(builder);return 1;}
@@ -112,6 +121,8 @@ static void map_buffer_finalize(void* buffer){
     *static_cast<uint64_t*>(buffer)=0;
 }
 static void* nvn_bootstrap(const char* name){
+    if(!strcmp(name,"nvnProgramInitialize"))return reinterpret_cast<void*>(shader_program_init);
+    if(!strcmp(name,"nvnProgramSetShadersExt"))return reinterpret_cast<void*>(shader_program_ext);
     if(!strcmp(name,"nvnWindowBuilderSetDefaults"))return reinterpret_cast<void*>(window_defaults);
     if(!strcmp(name,"nvnWindowBuilderSetNumActiveTextures") || !strcmp(name,"nvnWindowSetNumActiveTextures"))return reinterpret_cast<void*>(window_active_set);
     if(!strcmp(name,"nvnWindowBuilderGetNumActiveTextures") || !strcmp(name,"nvnWindowGetNumActiveTextures"))return reinterpret_cast<void*>(window_active_get);

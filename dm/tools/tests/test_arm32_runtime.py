@@ -961,6 +961,40 @@ pop {r4, pc}''', mutate=original)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0x123', r.stderr)
 
+    def test_nvn_extended_shader_records_widen_control_and_extension(self):
+        def records(image):
+            struct.pack_into('<QIIQII', image, 0x900, 0x1122334455667788, 0x8000a00, 0xf1234567,
+                             0x8877665544332211, 0, 0x1234)
+            image[0xa00] = 0x42
+            image[0x980:0x980+len(b'nvnProgramInitialize\0')] = b'nvnProgramInitialize\0'
+            image[0x9b0:0x9b0+len(b'nvnProgramSetShadersExt\0')] = b'nvnProgramSetShadersExt\0'
+        r = self.callback_fixture('nvnBootstrapLoader', '''push {r4-r6, lr}
+sub sp, sp, #8
+movw r4, #0x820
+movt r4, #0x800
+ldr r4, [r4]
+movw r0, #0x980
+movt r0, #0x800
+blx r4
+mov r5, r0
+mov r0, sp
+mov r1, #0
+blx r5
+movw r0, #0x9b0
+movt r0, #0x800
+blx r4
+mov r5, r0
+mov r0, sp
+mov r1, #2
+movw r2, #0x900
+movt r2, #0x800
+blx r5
+add sp, sp, #8
+pop {r4-r6, pc}''', mutate=records)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_nvn_window_active_texture_count_round_trip(self):
         def names(image):
             for i, name in enumerate(('nvnWindowBuilderSetDefaults', 'nvnWindowBuilderSetNumActiveTextures',

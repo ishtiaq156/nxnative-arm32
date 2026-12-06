@@ -11,9 +11,14 @@
 
 NV_32(nvnProgramInitialize,NEW(NVNprogram,"program",0),OBJ(NVNdevice,"device",1))
 NV_FINAL(nvnProgramFinalize,NVNprogram,"program")
-if(name=="nvnProgramSetShaders"){
+if(name=="nvnProgramSetShaders" || name=="nvnProgramSetShadersExt"){
     int count=int(r[1]);if(count<0 || count>6)throw std::runtime_error("invalid ARM32 shader stage count");
-    pointer(r[2],size_t(count)*16,false);std::array<NVNshaderData,6> stages{};
+    // Both AAPCS32 records are 16 bytes: u64 address, u32 control pointer,
+    // and either padding or a u32 extension. Native Ext has a 24-byte stride.
+    struct ShaderDataExt {u64 data;const void* control;u64 ext;};
+    static_assert(sizeof(ShaderDataExt)==24);
+    bool extended=name=="nvnProgramSetShadersExt";
+    pointer(r[2],size_t(count)*16,false);std::array<NVNshaderData,6> stages{};std::array<ShaderDataExt,6> ext_stages{};
     for(int i=0;i<count;i++){
         u32 at=r[2]+16*i;u64 code=read<u64>(at);u32 control=read<u32>(at+8);
         auto* ctl=control?pointer(control,0x708,false):nullptr;
@@ -22,8 +27,12 @@ if(name=="nvnProgramSetShaders"){
         if(code_size>=1u<<24)throw std::runtime_error("invalid ARM32 shader code extent");
         // Registered NVN buffer addresses are native pool addresses; control remains a CPU pointer.
         stages[i]={code,ctl};
+        if(extended)ext_stages[i]={code,ctl,read<u32>(at+12)};
     }
-    r[0]=reinterpret_cast<NVNT_nvnProgramSetShaders>(fn)(OBJ(NVNprogram,"program",0),count,stages.data());return;
+    auto* program=OBJ(NVNprogram,"program",0);
+    if(extended)r[0]=reinterpret_cast<NVNboolean(*)(NVNprogram*,int,const ShaderDataExt*)>(fn)(program,count,ext_stages.data());
+    else r[0]=reinterpret_cast<NVNT_nvnProgramSetShaders>(fn)(program,count,stages.data());
+    return;
 }
 NV_64(nvnDeviceGetTextureHandle,OBJ(NVNdevice,"device",0),int(r[1]),int(r[2]))
 NV_64(nvnDeviceGetImageHandle,OBJ(NVNdevice,"device",0),int(r[1]))
