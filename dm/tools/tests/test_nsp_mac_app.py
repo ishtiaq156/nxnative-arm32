@@ -167,6 +167,20 @@ class Icon(unittest.TestCase):
         self.assertEqual(self.out.read_bytes()[:4], b'icns')
 
 
+class PrewarmUploadEndpoint(unittest.TestCase):
+    def test_arm32_pack_requires_an_explicit_inbox(self):
+        args = ['Game.app', '--host', 'dmhost', '--patched', 'modules', '--romfs', 'romfs',
+                '--msl', 'msl', '--tables', 'profile', '--font', 'font', '--title-id', TID, '--name', 'Test Game']
+        inherited = 'https://example.com/inherited'
+        custom = 'https://example.com/custom'
+        with mock.patch.dict(os.environ, {'DM_PREWARM_UPLOAD_URL': inherited}):
+            self.assertEqual(pack_app.info_plist(pack_app.parse(args), '26.6', False)['DMPrewarmUploadURL'], inherited)
+            arm32 = pack_app.parse([*args, '--arm32'])
+            self.assertNotIn('DMPrewarmUploadURL', pack_app.info_plist(arm32, '26.6', False))
+            opt_in = pack_app.parse([*args, '--arm32', '--prewarm-upload-url', custom])
+            self.assertEqual(pack_app.info_plist(opt_in, '26.6', False)['DMPrewarmUploadURL'], custom)
+
+
 class PackReuse(unittest.TestCase):
     """Call the real pack entry point; only external compiler, icon and signing tools are faked. No host is run."""
     def setUp(self):

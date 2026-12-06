@@ -657,13 +657,17 @@ def parse(argv):
     ap.add_argument('--env-file', help='environment switches baked in (Resources/dm/env.txt)')
     ap.add_argument('--settings', help='the game\'s launcher settings (dm/games/settings.py output; Resources/dm/launcher.json, which the Mac front end reads)')
     ap.add_argument('--title-id', required=True); ap.add_argument('--name', required=True)
-    endpoint = HERE.parent / 'services/prewarm-inbox/endpoint.txt'
-    ap.add_argument('--prewarm-upload-url', default=os.environ.get('DM_PREWARM_UPLOAD_URL',
-                    endpoint.read_text(encoding='utf-8').strip() if endpoint.is_file() else None))
+    ap.add_argument('--prewarm-upload-url', help='contribution inbox URL (ARM32 apps require an explicit URL)')
     ap.add_argument('--version'); ap.add_argument('--bundle-id'); ap.add_argument('--category'); ap.add_argument('--lang'); ap.add_argument('--marker', help='the profile\'s romfs_marker')
     ap.add_argument('--icon', help='the game icon (icon.jpg from the control data)')
     ap.add_argument('--sign', default='-', help='codesign identity (default: - = ad-hoc)')
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.prewarm_upload_url is None and not args.arm32:
+        endpoint = HERE.parent / 'services/prewarm-inbox/endpoint.txt'
+        args.prewarm_upload_url = os.environ.get('DM_PREWARM_UPLOAD_URL')
+        if args.prewarm_upload_url is None and endpoint.is_file():
+            args.prewarm_upload_url = endpoint.read_text(encoding='utf-8').strip()
+    return args
 
 
 if __name__ == '__main__':

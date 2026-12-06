@@ -75,6 +75,8 @@ python3 scripts/pack_arm32_app.py --compile-work "$PIPELINE" --deps-dir "$DEPS" 
 
 Open the resulting app on your Mac. The app includes the NXNative settings launcher. Saves and logs remain keyed by the title ID. After an upstream merge, regenerate the shader libraries for the new chain and repeat the app validation.
 
+The app records and reuses prewarm keys locally in `pso_user.tsv`. To enable uploads to your own inbox, pass its Apps Script deployment URL to `scripts/pack_arm32_app.py` with `--prewarm-upload-url`. Local prewarming also works with the inbox unset.
+
 ## Runtime tests
 
 Use matching `nx_arm32_compile` and `nx_arm32_cli` binaries in `NX_ARM32_COMPILER` and `NX_ARM32_RUNTIME`. For the host-callback tests, build [the fixture host](../tests/fixtures/Arm32HostCallbacks.cpp) with C++20 against the ARM32 runtime, Dynarmic, mcl, and fmt, and set `NX_ARM32_CALLBACK_HOST` to that executable.

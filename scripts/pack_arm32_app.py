@@ -84,6 +84,7 @@ def main():
     destination.add_argument('--prepare-profile', action='store_true',
                              help='write the profile needed to build matching shaders, then stop')
     ap.add_argument('--title-id', required=True)
+    ap.add_argument('--prewarm-upload-url', help='Apps Script endpoint for your prewarm inbox')
     ap.add_argument('--direct-memory', action=argparse.BooleanOptionalAction, default=True,
                     help='use checked direct-memory trampolines with the original CPU cache')
     ap.add_argument('--core-handoff', choices=('broadcast', 'semaphore'), default='broadcast',
@@ -195,6 +196,8 @@ build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, id
            '--settings', settings, '--control-nacp', control_nacp,
            '--title-id', a.title_id, '--name', name, '--version', display_version,
            '--bundle-id', 'org.nxnative.arm32.'+a.title_id.lower(), '--icon', cached/'extract/icon.jpg']
+    if a.prewarm_upload_url:
+        cmd += ['--prewarm-upload-url', a.prewarm_upload_url]
     print('Packing the Mac app with the NXNative settings launcher', flush=True)
     run(cmd, work/'pack-app.log', env)
     print(f'App created: {a.out}\nCompiled blocks reused: {sum(m["blocks"] for m in build.values())}', flush=True)
