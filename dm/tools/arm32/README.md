@@ -75,7 +75,7 @@ python3 scripts/pack_arm32_app.py --compile-work "$PIPELINE" --deps-dir "$DEPS" 
 
 Open the resulting app on your Mac. The app includes the NXNative settings launcher. Saves and logs remain keyed by the title ID. After an upstream merge, regenerate the shader libraries for the new chain and repeat the app validation.
 
-The app records and reuses prewarm keys locally in `pso_user.tsv`. To enable uploads to your own inbox, pass its Apps Script deployment URL to `scripts/pack_arm32_app.py` with `--prewarm-upload-url`. Local prewarming also works with the inbox unset.
+The app records and reuses prewarm keys locally in `pso_user.tsv`. By default, it also sends eligible pipeline keys to the nxnative-arm32 contribution inbox. Players can turn off **Contribute prewarm lists automatically** in the launcher. To package an app with another inbox, pass its Apps Script deployment URL to `scripts/pack_arm32_app.py` with `--prewarm-upload-url`. Pass `--prewarm-upload-url ''` to package an app with uploads disabled. Local prewarming works independently.
 
 **Update prewarm list** fetches the game's `pso_manifest.tsv.gz` from this repository. To contribute a list, use the [prewarm seed importer](../../../docs/development.md#prewarm-lists) with your build's shader map, then submit the resulting manifest in a pull request.
 

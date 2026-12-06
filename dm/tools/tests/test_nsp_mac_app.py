@@ -168,17 +168,23 @@ class Icon(unittest.TestCase):
 
 
 class PrewarmUploadEndpoint(unittest.TestCase):
-    def test_arm32_pack_requires_an_explicit_inbox(self):
+    def test_arm32_pack_defaults_to_the_downstream_inbox(self):
         args = ['Game.app', '--host', 'dmhost', '--patched', 'modules', '--romfs', 'romfs',
                 '--msl', 'msl', '--tables', 'profile', '--font', 'font', '--title-id', TID, '--name', 'Test Game']
         inherited = 'https://example.com/inherited'
         custom = 'https://example.com/custom'
+        expected = (REPO / 'dm/services/prewarm-inbox/arm32-endpoint.txt').read_text().strip()
+        upstream = (REPO / 'dm/services/prewarm-inbox/endpoint.txt').read_text().strip()
+        self.assertTrue(expected)
+        self.assertNotEqual(expected, upstream)
         with mock.patch.dict(os.environ, {'DM_PREWARM_UPLOAD_URL': inherited}):
             self.assertEqual(pack_app.info_plist(pack_app.parse(args), '26.6', False)['DMPrewarmUploadURL'], inherited)
             arm32 = pack_app.parse([*args, '--arm32'])
-            self.assertNotIn('DMPrewarmUploadURL', pack_app.info_plist(arm32, '26.6', False))
-            opt_in = pack_app.parse([*args, '--arm32', '--prewarm-upload-url', custom])
-            self.assertEqual(pack_app.info_plist(opt_in, '26.6', False)['DMPrewarmUploadURL'], custom)
+            self.assertEqual(pack_app.info_plist(arm32, '26.6', False)['DMPrewarmUploadURL'], expected)
+            override = pack_app.parse([*args, '--arm32', '--prewarm-upload-url', custom])
+            self.assertEqual(pack_app.info_plist(override, '26.6', False)['DMPrewarmUploadURL'], custom)
+            disabled = pack_app.parse([*args, '--arm32', '--prewarm-upload-url', ''])
+            self.assertNotIn('DMPrewarmUploadURL', pack_app.info_plist(disabled, '26.6', False))
 
 
 class PackReuse(unittest.TestCase):
