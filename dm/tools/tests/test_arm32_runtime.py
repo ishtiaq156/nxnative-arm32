@@ -134,6 +134,40 @@ pop {r4, pc}''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0xffe00000', r.stderr)
 
+    def test_get_info_non_system_total_matches_application_pool(self):
+        self.fixture('mov r0, #0\nmov r1, #21\nmovw r2, #0x8001\nmovt r2, #0xffff\nmov r3, #0\nsvc #0x29\nmov r0, r1\nbx lr')
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0xc0000000', r.stderr)
+
+    def test_get_info_non_system_used_tracks_heap_and_matches_used_memory(self):
+        self.fixture('''mov r0, #0
+mov r1, #22
+mov r2, #0
+mov r3, #0
+svc #0x29
+mov r4, r1
+mov r1, #0x200000
+svc #1
+mov r0, #0
+mov r1, #22
+mov r2, #0
+mov r3, #0
+svc #0x29
+mov r5, r1
+mov r0, #0
+mov r1, #7
+mov r2, #0
+mov r3, #0
+svc #0x29
+cmp r1, r5
+subeq r0, r5, r4
+movne r0, #0
+bx lr''')
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x200000', r.stderr)
+
     def test_query_memory_uses_40_byte_ilp32_layout_and_ignores_r3(self):
         self.fixture('sub sp, sp, #64\nmov r0, sp\nadd r1, sp, #48\nmov r2, sp\nmov r3, #123\nsvc #6\nldr r0, [sp, #16]\nldr r1, [sp, #24]\nadd r0, r0, r1\nadd sp, sp, #64\nbx lr')
         r = self.boot()

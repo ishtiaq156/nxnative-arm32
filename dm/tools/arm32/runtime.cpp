@@ -1301,8 +1301,10 @@ public:
                 case 0:value=7;break;
                 case 2:case 3:value=0;break; // NPDM 32-bit address space without an alias region.
                 case 4:value=HeapBase;break;case 5:value=HeapCapacity;break;
-                case 6:value=0xc0000000;break;
-                case 7:for(auto& m:modules)value+=m.memory->size;value+=heap_size;break;
+                // The non-system queries use the same application-pool accounting
+                // as the original total/used queries; system resources are separate.
+                case 6:case 21:value=HeapCapacity;break;
+                case 7:case 22:for(auto& m:modules)value+=m.memory->size;value+=heap_size;break;
                 case 8:value=0;break;
                 case 11:if(sub>=entropy.size())throw std::runtime_error("invalid entropy sub-ID");value=entropy[sub];break;
                 case 12:value=0x200000;break;case 13:value=0xffe00000;break;
