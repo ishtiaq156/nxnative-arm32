@@ -7,8 +7,9 @@ Build macOS apps from your own 32-bit ARM Nintendo Switch game dumps. This proje
 | Game | Version | Platform | Status |
 | --- | --- | --- | --- |
 | [New Super Mario Bros. U Deluxe](dm/games/0100EA80032EA000/README.md) | 1.0.2 | Apple silicon Mac | Gameplay tested |
+| [Pikmin 3 Deluxe](dm/games/0100F4C009322000/README.md) | 1.2.0 | Apple silicon Mac | Gameplay tested (30 FPS target) |
 
-New titles need validation of their CPU code, SDK calls, graphics, audio, input, and save behavior. macOS is the supported target for ARM32. Local co-op and LAN play have yet to be validated for the listed game.
+New titles need validation of their CPU code, SDK calls, graphics, audio, input, and save behavior. macOS is the supported target for ARM32. Local co-op and LAN play have yet to be validated for the listed games.
 
 ## How to play
 

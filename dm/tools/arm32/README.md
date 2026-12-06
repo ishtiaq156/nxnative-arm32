@@ -1,6 +1,6 @@
 # Build an ARM32 Mac app
 
-These steps build New Super Mario Bros. U Deluxe 1.0.2 (title ID `0100EA80032EA000`, base package `v0`, update `v131072`). Run the commands from the repository root.
+Run the commands from the repository root. The example builds New Super Mario Bros. U Deluxe 1.0.2 (title ID `0100EA80032EA000`, base package `v0`, update `v131072`). For [Pikmin 3 Deluxe 1.2.0](../../games/0100F4C009322000/README.md), use title ID `0100F4C009322000`, base package `v0`, update `v327680`, and change the output filename accordingly.
 
 ## Prerequisites
 
@@ -52,7 +52,7 @@ The compiler validates the module inputs and can reuse matching translated block
 ## Compile shaders and package
 
 ```sh
-export DM_GAME=0100EA80032EA000
+export DM_GAME=0100EA80032EA000 # Pikmin 3 Deluxe: 0100F4C009322000
 export DM_GAMES_DIR="$WORK/profile" DM_GAMES_FIRST=1
 profile="$DM_GAMES_DIR/$DM_GAME"
 image="$WORK/image/RomFS.img"
@@ -72,6 +72,8 @@ python3 scripts/pack_arm32_app.py --compile-work "$PIPELINE" --deps-dir "$DEPS" 
   --title-id "$DM_GAME" --direct-memory --core-handoff semaphore \
   --core-executor --cached-cpu-maps --out "$WORK/NewSuperMarioBrosUDeluxe-1.0.2.app"
 ```
+
+For an exact registered build, the packer applies its optional `arm32_env` profile row to the bundled runtime environment. Pikmin 3 Deluxe uses this to reproduce the tested 30 FPS configuration. Explicit direct-memory, core-handoff, core-executor and cached-CPU-map arguments override those corresponding defaults. Other builds retain the ordinary defaults; generated shader tables and their input stamp must match the prepared profile. The optional row accepts only the checked runtime switches recognized by the packer.
 
 Open the resulting app on your Mac. The app includes the NXNative settings launcher. Saves and logs remain keyed by the title ID. After an upstream merge, regenerate the shader libraries for the new chain and repeat the app validation.
 

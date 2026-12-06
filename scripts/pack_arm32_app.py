@@ -72,6 +72,45 @@ def inputs(compile_work, stage):
     return report
 
 
+def runtime_env(registered, args):
+    """Only an exact registered build may supply tested runtime defaults."""
+    env = dict(DM_ARM32='1', DM_ARM32_DIRECT_MEMORY='1',
+               DM_ARM32_TARGETED_SCHEDULER='0', DM_ARM32_CORE_SEMAPHORE='0',
+               DM_ARM32_CORE_EXECUTOR='0', DM_ARM32_CACHED_CPU_MAPS='0')
+    boolean = set(env) - {'DM_ARM32'} | {
+        'DM_ARM32_INLINE_RECORD', 'DM_ARM32_INLINE_LIFECYCLE',
+        'DM_ARM32_OBJECT_MUTEX', 'DM_NVN_SUB_STREAM_READY',
+        'DM_NVN_SUB_WALL_ONLY', 'DM_NVN_SUB_STREAM', 'DM_PSO_PREPARE'}
+    seen = set()
+    if registered is not None:
+        for token in registered.words('arm32_env', ''):
+            key, sep, value = token.partition('=')
+            valid = (key in boolean and value in ('0', '1')
+                     or key == 'DM_LOCAL_QUEUE_BATCH' and value.isascii() and value.isdecimal() and 1 <= int(value) <= 32
+                     or key == 'DM_LOCAL_QUEUE_BATCH_US' and value.isascii() and value.isdecimal() and 0 <= int(value) <= 1000
+                     or key == 'DM_NVN_BARRIER' and value == 'full')
+            if not sep or not valid or key in seen:
+                raise ValueError(f'invalid or duplicate ARM32 profile runtime setting: {token}')
+            seen.add(key)
+            env[key] = value
+    for key, value in (('DM_ARM32_DIRECT_MEMORY', args.direct_memory),
+                       ('DM_ARM32_CORE_EXECUTOR', args.core_executor),
+                       ('DM_ARM32_CACHED_CPU_MAPS', args.cached_cpu_maps)):
+        if value is not None:
+            env[key] = str(int(value))
+    if args.core_handoff is not None:
+        env['DM_ARM32_TARGETED_SCHEDULER'] = env['DM_ARM32_CORE_SEMAPHORE'] = str(int(args.core_handoff == 'semaphore'))
+    return ''.join(f'{key}={value}\n' for key, value in env.items()).encode()
+
+
+def matching_profile(registered, display_version, version_modules):
+    if (registered/'game.tsv').is_file():
+        profile = game.Game(registered)
+        if {'display': display_version, **version_modules} in profile.builds().values():
+            return profile
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--compile-work', type=Path, required=True)
@@ -85,13 +124,13 @@ def main():
                              help='write the profile needed to build matching shaders, then stop')
     ap.add_argument('--title-id', required=True)
     ap.add_argument('--prewarm-upload-url', help='override the default contribution inbox URL (empty disables uploads)')
-    ap.add_argument('--direct-memory', action=argparse.BooleanOptionalAction, default=True,
+    ap.add_argument('--direct-memory', action=argparse.BooleanOptionalAction, default=None,
                     help='use checked direct-memory trampolines with the original CPU cache')
-    ap.add_argument('--core-handoff', choices=('broadcast', 'semaphore'), default='broadcast',
+    ap.add_argument('--core-handoff', choices=('broadcast', 'semaphore'), default=None,
                     help='choose the ARM32 virtual-CPU FIFO handoff; preserves the instruction quantum')
-    ap.add_argument('--core-executor', action='store_true',
+    ap.add_argument('--core-executor', action=argparse.BooleanOptionalAction, default=None,
                     help='use cooperative software CPU-context dispatch; native services retain their submitting threads')
-    ap.add_argument('--cached-cpu-maps', action='store_true',
+    ap.add_argument('--cached-cpu-maps', action=argparse.BooleanOptionalAction, default=None,
                     help='reuse validated CPU-map conversions with mapping/object lifetime invalidation')
     a = ap.parse_args()
     if not re.fullmatch('[0-9A-Fa-f]{16}', a.title_id):
@@ -115,8 +154,9 @@ def main():
     build = report['modules']
     version_modules = {module: meta['build_id'] for module, meta in build.items()}
     registered = REPO/'dm/games'/a.title_id.upper()
-    registered_build = {'display': display_version, **version_modules}
-    if (registered/'game.tsv').is_file() and registered_build in game.Game(registered).builds().values():
+    selected = matching_profile(registered, display_version, version_modules)
+    env_bytes = runtime_env(selected, a)
+    if selected is not None:
         text = (registered/'game.tsv').read_text(encoding='utf-8')
         profile_source = 'registered'
     else:
@@ -138,6 +178,8 @@ build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, id
 '''
         profile_source = 'generated'
     write_changed(profile/'game.tsv', text.encode())
+    env_file = work/'arm32-env.txt'
+    write_changed(env_file, env_bytes)
     print(f'Using {profile_source} ARM32 profile: {profile}', flush=True)
     for table, content in pipeline.EMPTY_TABLES.items():
         if not (profile/table).exists(): (profile/table).write_text(content)
@@ -179,13 +221,6 @@ build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, id
     print('Validating relocation of the cached blocks without executing the game', flush=True)
     run([host, stage], work/'validate-engine.log', dict(env, DM_ARM32='1', DM_ARM32_VALIDATE_ONLY='1'))
     font = work/'font'; font.mkdir(exist_ok=True)
-    env_file = work/'arm32-env.txt'
-    semaphore = str(int(a.core_handoff == 'semaphore'))
-    write_changed(env_file, ('DM_ARM32=1\nDM_ARM32_DIRECT_MEMORY='+str(int(a.direct_memory))+'\n'
-                            'DM_ARM32_TARGETED_SCHEDULER='+semaphore+'\n'
-                            'DM_ARM32_CORE_SEMAPHORE='+semaphore+'\n'
-                            'DM_ARM32_CORE_EXECUTOR='+str(int(a.core_executor))+'\n'
-                            'DM_ARM32_CACHED_CPU_MAPS='+str(int(a.cached_cpu_maps))+'\n').encode())
     control_nacp = cached/'extract/control.nacp'
     settings = work/'launcher.json'
     run([sys.executable, REPO/'dm/games/settings.py', a.title_id.upper(), stage, control_nacp, settings],
