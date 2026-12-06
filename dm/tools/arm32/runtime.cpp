@@ -332,7 +332,8 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     const bool cached_cpu_maps=getenv("DM_ARM32_CACHED_CPU_MAPS") && strcmp(getenv("DM_ARM32_CACHED_CPU_MAPS"),"0");
     const bool inline_nvn=!getenv("DM_ARM32_INLINE_NVN") || strcmp(getenv("DM_ARM32_INLINE_NVN"),"0");
     std::array<bool,std::size(ServiceBindings)> service_printed{};std::set<u32> svc_printed;
-    struct NvnObject{std::string kind;std::vector<uint64_t> memory;};std::map<u32,NvnObject> nvn_objects;
+    struct NvnObject{std::string kind;std::vector<uint64_t> memory;};std::unordered_map<u32,NvnObject> nvn_objects;
+    std::unordered_map<const void*,u32> nvn_object_addresses;
     u64 nvn_object_generation=1; // protected by object_mutex, including cached use
     struct CommandCallback{u32 function=0,data=0;};std::map<u32,CommandCallback> command_callbacks;
     Dynarmic::ExclusiveMonitor monitor{4};
@@ -867,7 +868,7 @@ public:
         nvn_entries[index].store(&nvn_functions.back(),std::memory_order_release);
         return NvnCallBase+8*index;
     }
-    void* nvn_object(u32 guest,const std::string& kind,size_t size,bool create=false){
+    void* nvn_object(u32 guest,std::string_view kind,size_t size,bool create=false){
         if(!guest)return nullptr;
         // The host's tex_t fits the smallest NVNtexture (0x80). Keep its opaque
         // representation in guest backing: games copy and compare whole texture
@@ -877,14 +878,19 @@ public:
         pointer(guest,4,true);std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=nvn_objects.find(guest);
         if(create)++nvn_object_generation;
         if(it==nvn_objects.end()){
-            if(!create)throw std::runtime_error("ARM32 NVN object not initialized: "+kind);
-            it=nvn_objects.emplace(guest,NvnObject{kind,std::vector<uint64_t>((size+7)/8)}).first;
+            if(!create)throw std::runtime_error("ARM32 NVN object not initialized: "+std::string(kind));
+            it=nvn_objects.emplace(guest,NvnObject{std::string(kind),std::vector<uint64_t>((size+7)/8)}).first;
+            nvn_object_addresses.emplace(it->second.memory.data(),guest);
         }
         // Initialize/SetDefaults starts a new opaque object's lifetime. Stack and
         // allocator storage can have held any finalized NVN object before it.
-        if(it->second.kind!=kind && create)
-            it->second=NvnObject{kind,std::vector<uint64_t>((size+7)/8)};
-        if(it->second.kind!=kind)throw std::runtime_error("ARM32 NVN object type mismatch: expected "+kind+", found "+it->second.kind);
+        if(it->second.kind!=kind && create){
+            NvnObject replacement{std::string(kind),std::vector<uint64_t>((size+7)/8)};
+            nvn_object_addresses.erase(it->second.memory.data());
+            it->second=std::move(replacement);
+            nvn_object_addresses.emplace(it->second.memory.data(),guest);
+        }
+        if(it->second.kind!=kind)throw std::runtime_error("ARM32 NVN object type mismatch: expected "+std::string(kind)+", found "+it->second.kind);
         return it->second.memory.data();
     }
     template<class T>T* nvn_typed(u32 address,const char* kind,bool create=false){return static_cast<T*>(nvn_object(address,kind,sizeof(T),create));}
@@ -934,10 +940,20 @@ public:
         }
         r[0]=cache.reverse_guest;
     }
+    // Called under object_mutex, including when retiring a re-used guest address.
+    void retire_nvn_object(u32 guest){
+        auto it=nvn_objects.find(guest);
+        if(it!=nvn_objects.end()){
+            nvn_object_addresses.erase(it->second.memory.data());
+            nvn_objects.erase(it);
+        }
+        ++nvn_object_generation;
+    }
     u32 nvn_guest_object(const void* pointer){
         std::lock_guard<std::recursive_mutex> lock(object_mutex);
         if(!pointer)return 0;
-        for(auto& [address,object]:nvn_objects)if(object.memory.data()==pointer)return address;
+        auto it=nvn_object_addresses.find(pointer);
+        if(it!=nvn_object_addresses.end())return it->second;
         throw std::runtime_error("NVN returned an unregistered native object");
     }
     void invoke_nvn(size_t index){
@@ -964,7 +980,7 @@ public:
             }else if(name=="nvnDeviceSetDebugLabel"){
                 auto label=string(r[1]);reinterpret_cast<void(*)(void*,const char*)>(fn)(nvn_object(r[0],"device",0x3000),label.c_str());
             }else if(name=="nvnDeviceFinalize"){
-                u32 guest=r[0];reinterpret_cast<void(*)(void*)>(fn)(nvn_object(guest,"device",0x3000));{std::lock_guard<std::recursive_mutex> lock(object_mutex);nvn_objects.erase(guest);++nvn_object_generation;}
+                u32 guest=r[0];reinterpret_cast<void(*)(void*)>(fn)(nvn_object(guest,"device",0x3000));{std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);}
             }else {
 #include "nvn_adapters.inc"
                 throw std::runtime_error("ARM32 NVN adapter not implemented: "+name);

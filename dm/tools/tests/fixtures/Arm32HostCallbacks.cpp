@@ -189,6 +189,16 @@ static uint8_t map_buffer_initialize(void* buffer,const void* builder){
     if(!buffer || builder)throw std::runtime_error("authored buffer initialization ABI mismatch");
     *static_cast<uint64_t*>(buffer)=0x425546;return 1;
 }
+static uintptr_t authored_pool_address;
+static uint8_t map_pool_initialize(void* pool,const void* builder){
+    auto result=map_buffer_initialize(pool,builder);
+    authored_pool_address=reinterpret_cast<uintptr_t>(pool);
+    return result;
+}
+static void* buffer_get_pool(const void* buffer){
+    if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored buffer pool query ABI mismatch");
+    return reinterpret_cast<void*>(authored_pool_address);
+}
 static void* map_buffer(const void* buffer){
     if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored buffer map ABI mismatch");
     ++authored_map_calls;
@@ -239,10 +249,11 @@ static void* nvn_bootstrap(const char* name){
     if(!strcmp(name,"nvnVertexAttribStateGetStreamIndex"))return reinterpret_cast<void*>(vertex_format);
     if(!strcmp(name,"nvnDeviceGetInteger"))return reinterpret_cast<void*>(map_device_integer);
     if(!strcmp(name,"nvnBufferInitialize"))return reinterpret_cast<void*>(map_buffer_initialize);
+    if(!strcmp(name,"nvnBufferGetMemoryPool"))return reinterpret_cast<void*>(buffer_get_pool);
     if(!strcmp(name,"nvnBufferGetAddress"))return reinterpret_cast<void*>(buffer_address);
     if(!strcmp(name,"nvnBufferMap"))return reinterpret_cast<void*>(map_buffer);
     if(!strcmp(name,"nvnBufferFinalize"))return reinterpret_cast<void*>(map_buffer_finalize);
-    if(!strcmp(name,"nvnMemoryPoolInitialize"))return reinterpret_cast<void*>(map_buffer_initialize);
+    if(!strcmp(name,"nvnMemoryPoolInitialize"))return reinterpret_cast<void*>(map_pool_initialize);
     if(!strcmp(name,"nvnMemoryPoolMap"))return reinterpret_cast<void*>(map_buffer);
     if(!strcmp(name,"nvnMemoryPoolFinalize"))return reinterpret_cast<void*>(map_buffer_finalize);
     return nullptr;

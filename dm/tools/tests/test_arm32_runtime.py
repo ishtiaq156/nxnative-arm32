@@ -1396,6 +1396,72 @@ pop {r4, r5, r6, r7, r8, pc}'''
                                               DM_ARM32_BUFFER_MAP_PROFILE='1'), mutate=names)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_native_nvn_reverse_lookup_tracks_pool_lifetime(self):
+        for mode in ('live', 'retired', 'reinitialized', 'retyped'):
+            with self.subTest(mode=mode):
+                tail = ''
+                if mode in ('retired', 'reinitialized'):
+                    tail += """adr r0, finalize_name
+blx r4
+mov r8, r0
+mov r0, r7
+blx r8
+"""
+                if mode == 'reinitialized':
+                    tail += "mov r0, r7\nmov r1, #0\nblx r5\n"
+                if mode == 'retyped':
+                    tail += "mov r0, r7\nmov r1, #0\nblx r6\n"
+                r = self.callback_fixture('nvnBootstrapLoader', """push {r4-r8,lr}
+sub sp, sp, #48
+movw r4, #0x1020
+movt r4, #0x800
+ldr r4, [r4]
+adr r0, pool_name
+blx r4
+mov r5, r0
+adr r0, buffer_name
+blx r4
+mov r6, r0
+add r7, sp, #16
+mov r0, r7
+mov r1, #0
+blx r5
+mov r0, sp
+mov r1, #0
+blx r6
+adr r0, get_name
+blx r4
+mov r8, r0
+mov r0, sp
+blx r8
+cmp r0, r7
+bne bad
+""" + tail + """adr r0, get_name
+blx r4
+mov r8, r0
+mov r0, sp
+blx r8
+cmp r0, r7
+bne bad
+mov r0, #42
+b done
+bad: mov r0, #0
+done:
+add sp, sp, #48
+pop {r4-r8,pc}
+pool_name: .asciz "nvnMemoryPoolInitialize"
+buffer_name: .asciz "nvnBufferInitialize"
+get_name: .asciz "nvnBufferGetMemoryPool"
+finalize_name: .asciz "nvnMemoryPoolFinalize"
+.align 2""", extended=True)
+                if mode in ('retired', 'retyped'):
+                    self.assertNotEqual(r.returncode, 0, r.stderr)
+                    self.assertIn('NVN returned an unregistered native object', r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_cached_map_calls_native_query_again_when_pointer_changes(self):
         for cached in ('0', '1'):
             for pool in (False, True):

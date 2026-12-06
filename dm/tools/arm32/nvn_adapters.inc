@@ -1,17 +1,21 @@
 // Explicit ARM32 -> native NVN ABI conversions. Included inside invoke_nvn's try block.
 #define OBJ(T,K,I) nvn_typed<T>(r[I],K)
 #define NEW(T,K,I) nvn_typed<T>(r[I],K,true)
-#define NV_VOID(N,...) if(tag==nvn_tag(#N) && name==#N){reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);return;}
-#define NV_32(N,...) if(tag==nvn_tag(#N) && name==#N){r[0]=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);return;}
-#define NV_64(N,...) if(tag==nvn_tag(#N) && name==#N){u64 value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);r[0]=value;r[1]=value>>32;return;}
-#define NV_MAP(N,...) if(tag==nvn_tag(#N) && name==#N){auto* value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);r[0]=value?guest_address(value):0;return;}
-#define NV_OBJECT(N,...) if(tag==nvn_tag(#N) && name==#N){r[0]=nvn_guest_object(reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__));return;}
-#define NV_FLOAT(N,...) if(tag==nvn_tag(#N) && name==#N){float value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);memcpy(&extregs()[0],&value,4);return;}
-#define NV_FINAL(N,T,K) if(tag==nvn_tag(#N) && name==#N){std::optional<CpuMapMutation> mutation;if constexpr(std::is_same_v<T,NVNmemoryPool> || std::is_same_v<T,NVNbuffer>)mutation.emplace(*this);u32 guest=r[0];reinterpret_cast<NVNT_##N>(fn)(nvn_typed<T>(guest,K));{std::lock_guard<std::recursive_mutex> lock(object_mutex);nvn_objects.erase(guest);++nvn_object_generation;command_callbacks.erase(guest);}return;}
+#define NV_VOID(N,...) case nvn_tag(#N): if(name!=#N)break; {reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);return;}
+#define NV_32(N,...) case nvn_tag(#N): if(name!=#N)break; {r[0]=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);return;}
+#define NV_64(N,...) case nvn_tag(#N): if(name!=#N)break; {u64 value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);r[0]=value;r[1]=value>>32;return;}
+#define NV_MAP(N,...) case nvn_tag(#N): if(name!=#N)break; {auto* value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);r[0]=value?guest_address(value):0;return;}
+#define NV_OBJECT(N,...) case nvn_tag(#N): if(name!=#N)break; {r[0]=nvn_guest_object(reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__));return;}
+#define NV_FLOAT(N,...) case nvn_tag(#N): if(name!=#N)break; {float value=reinterpret_cast<NVNT_##N>(fn)(__VA_ARGS__);memcpy(&extregs()[0],&value,4);return;}
+#define NV_FINAL(N,T,K) case nvn_tag(#N): if(name!=#N)break; {std::optional<CpuMapMutation> mutation;if constexpr(std::is_same_v<T,NVNmemoryPool> || std::is_same_v<T,NVNbuffer>)mutation.emplace(*this);u32 guest=r[0];reinterpret_cast<NVNT_##N>(fn)(nvn_typed<T>(guest,K));{std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);command_callbacks.erase(guest);}return;}
 
+switch(tag){
 NV_32(nvnProgramInitialize,NEW(NVNprogram,"program",0),OBJ(NVNdevice,"device",1))
 NV_FINAL(nvnProgramFinalize,NVNprogram,"program")
-if(name=="nvnProgramSetShaders" || name=="nvnProgramSetShadersExt"){
+case nvn_tag("nvnProgramSetShaders"):
+case nvn_tag("nvnProgramSetShadersExt"):
+    if(!(name=="nvnProgramSetShaders" || name=="nvnProgramSetShadersExt"))break;
+{
     int count=int(r[1]);if(count<0 || count>6)throw std::runtime_error("invalid ARM32 shader stage count");
     // Both AAPCS32 records are 16 bytes: u64 address, u32 control pointer,
     // and either padding or a u32 extension. Native Ext has a 24-byte stride.
@@ -46,7 +50,9 @@ NV_VOID(nvnMemoryPoolBuilderSetStorage,OBJ(NVNmemoryPoolBuilder,"memory pool bui
 NV_VOID(nvnMemoryPoolBuilderSetFlags,OBJ(NVNmemoryPoolBuilder,"memory pool builder",0),int(r[1]))
 NV_32(nvnMemoryPoolBuilderGetSize,OBJ(NVNmemoryPoolBuilder,"memory pool builder",0))
 NV_32(nvnMemoryPoolBuilderGetFlags,OBJ(NVNmemoryPoolBuilder,"memory pool builder",0))
-if(tag==nvn_tag("nvnMemoryPoolInitialize") && name=="nvnMemoryPoolInitialize"){
+case nvn_tag("nvnMemoryPoolInitialize"):
+    if(!(tag==nvn_tag("nvnMemoryPoolInitialize") && name=="nvnMemoryPoolInitialize"))break;
+{
     CpuMapMutation mutation(*this);r[0]=reinterpret_cast<NVNT_nvnMemoryPoolInitialize>(fn)(NEW(NVNmemoryPool,"memory pool",0),OBJ(NVNmemoryPoolBuilder,"memory pool builder",1));return;
 }
 NV_FINAL(nvnMemoryPoolFinalize,NVNmemoryPool,"memory pool")
@@ -54,7 +60,9 @@ NV_MAP(nvnMemoryPoolMap,OBJ(NVNmemoryPool,"memory pool",0))
 NV_64(nvnMemoryPoolGetBufferAddress,OBJ(NVNmemoryPool,"memory pool",0))
 NV_32(nvnMemoryPoolGetSize,OBJ(NVNmemoryPool,"memory pool",0))
 NV_32(nvnMemoryPoolGetFlags,OBJ(NVNmemoryPool,"memory pool",0))
-if(name=="nvnMemoryPoolMapVirtual"){
+case nvn_tag("nvnMemoryPoolMapVirtual"):
+    if(!(name=="nvnMemoryPoolMapVirtual"))break;
+{
     CpuMapMutation mutation(*this);
     struct Request{NVNmemoryPool* physical;int64_t physical_offset,virtual_offset;u64 size;int32_t storage_class,pad;};
     static_assert(sizeof(Request)==40);
@@ -72,7 +80,9 @@ NV_VOID(nvnBufferBuilderSetDevice,NEW(NVNbufferBuilder,"buffer builder",0),OBJ(N
 NV_VOID(nvnBufferBuilderSetStorage,OBJ(NVNbufferBuilder,"buffer builder",0),OBJ(NVNmemoryPool,"memory pool",1),ptrdiff_t(int32_t(r[2])),size_t(r[3]))
 NV_32(nvnBufferBuilderGetMemoryOffset,OBJ(NVNbufferBuilder,"buffer builder",0))
 NV_32(nvnBufferBuilderGetSize,OBJ(NVNbufferBuilder,"buffer builder",0))
-if(tag==nvn_tag("nvnBufferInitialize") && name=="nvnBufferInitialize"){
+case nvn_tag("nvnBufferInitialize"):
+    if(!(tag==nvn_tag("nvnBufferInitialize") && name=="nvnBufferInitialize"))break;
+{
     CpuMapMutation mutation(*this);r[0]=reinterpret_cast<NVNT_nvnBufferInitialize>(fn)(NEW(NVNbuffer,"buffer",0),OBJ(NVNbufferBuilder,"buffer builder",1));return;
 }
 NV_FINAL(nvnBufferFinalize,NVNbuffer,"buffer")
@@ -154,7 +164,12 @@ NV_FINAL(nvnTextureFinalize,NVNtexture,"texture")
 NV_32(nvnTextureCompare,OBJ(NVNtexture,"texture",0),OBJ(NVNtexture,"texture",1))
 NV_VOID(nvnTextureFlushTexels,OBJ(NVNtexture,"texture",0),r[1]?static_cast<const NVNtextureView*>(pointer(r[1],16,false)):nullptr,static_cast<const NVNcopyRegion*>(pointer(r[2],sizeof(NVNcopyRegion),false)))
 NV_VOID(nvnTextureInvalidateTexels,OBJ(NVNtexture,"texture",0),r[1]?static_cast<const NVNtextureView*>(pointer(r[1],16,false)):nullptr,static_cast<const NVNcopyRegion*>(pointer(r[2],sizeof(NVNcopyRegion),false)))
-if(name=="nvnTextureWriteTexels" || name=="nvnTextureWriteTexelsStrided" || name=="nvnTextureReadTexels" || name=="nvnTextureReadTexelsStrided"){
+case nvn_tag("nvnTextureWriteTexels"):
+case nvn_tag("nvnTextureWriteTexelsStrided"):
+case nvn_tag("nvnTextureReadTexels"):
+case nvn_tag("nvnTextureReadTexelsStrided"):
+    if(!(name=="nvnTextureWriteTexels" || name=="nvnTextureWriteTexelsStrided" || name=="nvnTextureReadTexels" || name=="nvnTextureReadTexelsStrided"))break;
+{
     auto* texture=OBJ(NVNtexture,"texture",0);auto* view=r[1]?static_cast<const NVNtextureView*>(pointer(r[1],16,false)):nullptr;
     auto* area=static_cast<const NVNcopyRegion*>(pointer(r[2],sizeof(NVNcopyRegion),false));
     void* get_format=nullptr;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
@@ -186,13 +201,19 @@ NV_VOID(nvnWindowBuilderSetNativeWindow,OBJ(NVNwindowBuilder,"window builder",0)
 NV_VOID(nvnWindowBuilderSetPresentInterval,OBJ(NVNwindowBuilder,"window builder",0),int(r[1]))
 // The native backend implements these NVN entry points without generated
 // prototypes. Pass the translated opaque object and signed texture count.
-if(name=="nvnWindowBuilderSetNumActiveTextures"){
+case nvn_tag("nvnWindowBuilderSetNumActiveTextures"):
+    if(!(name=="nvnWindowBuilderSetNumActiveTextures"))break;
+{
     reinterpret_cast<void(*)(NVNwindowBuilder*,int)>(fn)(OBJ(NVNwindowBuilder,"window builder",0),int(r[1]));return;
 }
-if(name=="nvnWindowBuilderGetNumActiveTextures"){
+case nvn_tag("nvnWindowBuilderGetNumActiveTextures"):
+    if(!(name=="nvnWindowBuilderGetNumActiveTextures"))break;
+{
     r[0]=reinterpret_cast<int(*)(const NVNwindowBuilder*)>(fn)(OBJ(NVNwindowBuilder,"window builder",0));return;
 }
-if(name=="nvnWindowBuilderSetTextures"){
+case nvn_tag("nvnWindowBuilderSetTextures"):
+    if(!(name=="nvnWindowBuilderSetTextures"))break;
+{
     int count=int(r[1]);if(count<0 || count>16)throw std::runtime_error("invalid ARM32 window texture count");
     pointer(r[2],size_t(count)*4,false);std::vector<NVNtexture*> textures;
     textures.resize(count);
@@ -204,10 +225,14 @@ NV_FINAL(nvnWindowFinalize,NVNwindow,"window")
 NV_32(nvnWindowBuilderGetPresentInterval,OBJ(NVNwindowBuilder,"window builder",0))
 NV_32(nvnWindowGetPresentInterval,OBJ(NVNwindow,"window",0))
 NV_VOID(nvnWindowSetPresentInterval,OBJ(NVNwindow,"window",0),int(r[1]))
-if(name=="nvnWindowSetNumActiveTextures"){
+case nvn_tag("nvnWindowSetNumActiveTextures"):
+    if(!(name=="nvnWindowSetNumActiveTextures"))break;
+{
     reinterpret_cast<void(*)(NVNwindow*,int)>(fn)(OBJ(NVNwindow,"window",0),int(r[1]));return;
 }
-if(name=="nvnWindowGetNumActiveTextures"){
+case nvn_tag("nvnWindowGetNumActiveTextures"):
+    if(!(name=="nvnWindowGetNumActiveTextures"))break;
+{
     r[0]=reinterpret_cast<int(*)(const NVNwindow*)>(fn)(OBJ(NVNwindow,"window",0));return;
 }
 NV_VOID(nvnWindowSetCrop,OBJ(NVNwindow,"window",0),int(r[1]),int(r[2]),int(r[3]),int(read<u32>(r[13])))
@@ -223,11 +248,15 @@ NV_32(nvnWindowAcquireTexture,OBJ(NVNwindow,"window",0),OBJ(NVNsync,"sync",1),st
 
 NV_32(nvnCommandBufferInitialize,NEW(NVNcommandBuffer,"command buffer",0),OBJ(NVNdevice,"device",1))
 NV_FINAL(nvnCommandBufferFinalize,NVNcommandBuffer,"command buffer")
-if(name=="nvnCommandBufferSetMemoryCallback"){
+case nvn_tag("nvnCommandBufferSetMemoryCallback"):
+    if(!(name=="nvnCommandBufferSetMemoryCallback"))break;
+{
     {std::lock_guard<std::recursive_mutex> lock(object_mutex);command_callbacks[r[0]].function=r[1];}
     reinterpret_cast<NVNT_nvnCommandBufferSetMemoryCallback>(fn)(OBJ(NVNcommandBuffer,"command buffer",0),r[1]?command_memory_callback:nullptr);return;
 }
-if(name=="nvnCommandBufferSetMemoryCallbackData"){
+case nvn_tag("nvnCommandBufferSetMemoryCallbackData"):
+    if(!(name=="nvnCommandBufferSetMemoryCallbackData"))break;
+{
     {std::lock_guard<std::recursive_mutex> lock(object_mutex);command_callbacks[r[0]].data=r[1];}
     reinterpret_cast<NVNT_nvnCommandBufferSetMemoryCallbackData>(fn)(OBJ(NVNcommandBuffer,"command buffer",0),this);return;
 }
@@ -258,13 +287,17 @@ NV_VOID(nvnCommandBufferBindUniformBuffers,OBJ(NVNcommandBuffer,"command buffer"
 NV_VOID(nvnCommandBufferBindStorageBuffers,OBJ(NVNcommandBuffer,"command buffer",0),NVNshaderStage(r[1]),int(r[2]),int(r[3]),static_cast<const NVNbufferRange*>(pointer(read<u32>(r[13]),size_t(r[3])*16,false)))
 NV_VOID(nvnCommandBufferBindTextures,OBJ(NVNcommandBuffer,"command buffer",0),NVNshaderStage(r[1]),int(r[2]),int(r[3]),static_cast<const NVNtextureHandle*>(pointer(read<u32>(r[13]),size_t(r[3])*8,false)))
 NV_VOID(nvnCommandBufferBindImages,OBJ(NVNcommandBuffer,"command buffer",0),NVNshaderStage(r[1]),int(r[2]),int(r[3]),static_cast<const NVNimageHandle*>(pointer(read<u32>(r[13]),size_t(r[3])*8,false)))
-if(name=="nvnCommandBufferUpdateUniformBuffer"){
+case nvn_tag("nvnCommandBufferUpdateUniformBuffer"):
+    if(!(name=="nvnCommandBufferUpdateUniformBuffer"))break;
+{
     u64 address=u64(r[2])|(u64(r[3])<<32);u32 capacity=read<u32>(r[13]),size=read<u32>(r[13]+8);
     int32_t offset=read<u32>(r[13]+4);u32 data=read<u32>(r[13]+12);
     if(offset<0 || u64(offset)+size>capacity)throw std::runtime_error("ARM32 uniform update exceeds buffer");
     reinterpret_cast<NVNT_nvnCommandBufferUpdateUniformBuffer>(fn)(OBJ(NVNcommandBuffer,"command buffer",0),address,capacity,offset,size,pointer(data,size,false));return;
 }
-if(name=="nvnCommandBufferSetRenderTargets"){
+case nvn_tag("nvnCommandBufferSetRenderTargets"):
+    if(!(name=="nvnCommandBufferSetRenderTargets"))break;
+{
     int count=int(r[1]);if(count<0 || count>8)throw std::runtime_error("invalid ARM32 render target count");
     pointer(r[2],size_t(count)*4,false);if(r[3])pointer(r[3],size_t(count)*4,false);
     std::array<const NVNtexture*,8> textures{};std::array<const NVNtextureView*,8> views{};
@@ -424,7 +457,11 @@ NV_VOID(nvnCommandBufferSetConservativeRasterEnable,nvn_typed<NVNcommandBuffer>(
 NV_VOID(nvnCommandBufferSetSubpixelPrecisionBias,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),int(r[1]),int(r[2]))
 NV_VOID(nvnCommandBufferCopyBufferToBuffer,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),(u64(r[2])|(u64(r[3])<<32)),read<u64>(r[13]+0),size_t(read<u32>(r[13]+8)),int(read<u32>(r[13]+12)))
 // NVN buffer addresses are 64-bit GPU addresses, not guest CPU pointers.
-if(name=="nvnCommandBufferCopyBufferToTexture" || name=="nvnCommandBufferCopyTextureToBuffer" || name=="nvnCommandBufferCopyTextureToTexture"){
+case nvn_tag("nvnCommandBufferCopyBufferToTexture"):
+case nvn_tag("nvnCommandBufferCopyTextureToBuffer"):
+case nvn_tag("nvnCommandBufferCopyTextureToTexture"):
+    if(!(name=="nvnCommandBufferCopyBufferToTexture" || name=="nvnCommandBufferCopyTextureToBuffer" || name=="nvnCommandBufferCopyTextureToTexture"))break;
+{
     auto view=[&](u32 address){return address?static_cast<const NVNtextureView*>(pointer(address,sizeof(NVNtextureView),false)):nullptr;};
     auto region=[&](u32 address){return static_cast<const NVNcopyRegion*>(pointer(address,sizeof(NVNcopyRegion),false));};
     auto* cb=OBJ(NVNcommandBuffer,"command buffer",0);
@@ -483,7 +520,9 @@ NV_32(nvnTextureBuilderGetStride,OBJ(NVNtextureBuilder,"texture builder",0))
 NV_32(nvnTextureBuilderGetGLTextureName,OBJ(NVNtextureBuilder,"texture builder",0))
 NV_32(nvnTextureBuilderGetMemoryOffset,OBJ(NVNtextureBuilder,"texture builder",0))
 NV_32(nvnTextureGetZCullStorageSize,OBJ(NVNtexture,"texture",0))
-if(name=="nvnTextureGetFlags"){
+case nvn_tag("nvnTextureGetFlags"):
+    if(!(name=="nvnTextureGetFlags"))break;
+{
     if(!r[0])throw std::runtime_error("null ARM32 texture argument in nvnTextureGetFlags");
     r[0]=reinterpret_cast<NVNT_nvnTextureGetFlags>(fn)(OBJ(NVNtexture,"texture",0));return;
 }
@@ -531,6 +570,9 @@ NV_VOID(nvnTextureSetDebugLabel,OBJ(NVNtexture,"texture",0),r[1]?string(r[1]).c_
 NV_VOID(nvnSamplerSetDebugLabel,OBJ(NVNsampler,"sampler",0),r[1]?string(r[1]).c_str():nullptr)
 NV_VOID(nvnCommandBufferSetDebugLabel,OBJ(NVNcommandBuffer,"command buffer",0),r[1]?string(r[1]).c_str():nullptr)
 NV_VOID(nvnSyncSetDebugLabel,OBJ(NVNsync,"sync",0),r[1]?string(r[1]).c_str():nullptr)
+
+default: break;
+}
 
 #undef OBJ
 #undef NEW
