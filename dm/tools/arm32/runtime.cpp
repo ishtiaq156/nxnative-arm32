@@ -70,7 +70,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -105,12 +105,26 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE",true,ServiceAdapter::SelfUid},
     {"_ZN2nn2oe18GetDesiredLanguageEv",false,ServiceAdapter::Struct8Result0},
     {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE",false,ServiceAdapter::Struct8Result1},
+    {"_ZN2nn3hid18InitializeDebugPadEv",false},
+    {"_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE",false,ServiceAdapter::DebugPadState},
+    {"_ZN2nn3hid18InitializeKeyboardEv",false},
+    {"_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE",false,ServiceAdapter::KeyboardState},
+    {"_ZN2nn3hid15InitializeMouseEv",false},
+    {"_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi",true,ServiceAdapter::MouseStates},
     {"_ZN2nn3hid14InitializeNpadEv",false},
     {"_ZN2nn3hid21InitializeTouchScreenEv",false},
     {"_ZN2nn3hid22SetSupportedNpadIdTypeEPKjj",false,ServiceAdapter::IdArray,"_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm"},
     {"_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",false,ServiceAdapter::Int1},
     {"_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE",false,ServiceAdapter::Int1},
+    {"_ZN2nn3hid24GetSupportedNpadStyleSetEv",true},
+    {"_ZN2nn3hid18GetNpadJoyHoldTypeEv",true},
+    {"_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE",true,ServiceAdapter::HidControllerSupport},
+    {"_ZN2nn3hid21ShowControllerSupportERKNS0_20ControllerSupportArgE",true,ServiceAdapter::HidControllerSupport},
     {"_ZN2nn3hid15GetNpadStyleSetERKj",true,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE",false,ServiceAdapter::HidBindStyle},
+    {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",false,ServiceAdapter::HidStateSingle},
+    {"_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::MotionStateSingle},
+    {"_ZN2nn3hid18SwapNpadAssignmentERKjS2_",false,ServiceAdapter::Ref32Pair},
     {"_ZN2nn3hid20GetNpadJoyAssignmentERKj",true,ServiceAdapter::Ref32},
     {"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj",true,ServiceAdapter::HidStates},
     {"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj",true,ServiceAdapter::HidStates},
@@ -936,6 +950,33 @@ public:
                     }else if(config)r[0]=guest_call_at(original_export(binding.name),{args[0],temporary,args[2],args[3]});
                     else r[0]=guest_call_at(original_export(binding.name),{temporary,0,0,0});
                     r[13]=saved_sp;if(opening && !r[0])audio_start(args[0]);break;
+                }
+                case ServiceAdapter::HidControllerSupport:{
+                    // Both SDKs start the argument with signed min/max player
+                    // counts. Native controller support consumes only those.
+                    // ResultInfo is two 32-bit words, including in AAPCS32.
+                    bool info=std::string_view(binding.name).find("ResultInfo")!=std::string_view::npos;
+                    if(info)r[0]=reinterpret_cast<u32(*)(void*,const void*)>(fn)(r[0]?pointer(r[0],8,true):nullptr,pointer(r[1],2,false));
+                    else r[0]=reinterpret_cast<u32(*)(const void*)>(fn)(pointer(r[0],2,false));
+                    break;
+                }
+                case ServiceAdapter::HidBindStyle:{
+                    auto* id=pointer(r[0],4,false);auto* event=pointer(r[1],0x40,true);
+                    reinterpret_cast<void(*)(const void*,void*,int)>(fn)(id,event,int(r[2]));break;
+                }
+                case ServiceAdapter::HidStateSingle:case ServiceAdapter::MotionStateSingle:{
+                    size_t size=binding.adapter==ServiceAdapter::HidStateSingle?0x28:0x60;
+                    reinterpret_cast<void(*)(void*,const void*)>(fn)(pointer(r[0],size,true),pointer(r[1],4,false));break;
+                }
+                case ServiceAdapter::Ref32Pair:
+                    reinterpret_cast<void(*)(const void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],4,false));break;
+                case ServiceAdapter::DebugPadState:case ServiceAdapter::KeyboardState:{
+                    size_t size=binding.adapter==ServiceAdapter::DebugPadState?0x20:0x30;
+                    reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],size,true));break;
+                }
+                case ServiceAdapter::MouseStates:{
+                    int count=int32_t(r[1]);if(count>1024)throw std::runtime_error("invalid ARM32 mouse state count");
+                    r[0]=reinterpret_cast<int(*)(void*,int)>(fn)(pointer(r[0],count>0?size_t(count)*0x28:0,true),count);break;
                 }
                 case ServiceAdapter::TouchState:
                     reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],0x38,true));break;

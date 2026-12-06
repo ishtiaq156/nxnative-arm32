@@ -961,6 +961,116 @@ pop {r4, pc}''', mutate=original)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0x123', r.stderr)
 
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_hid_controller_support_layout_and_overloads(self):
+        for name, args in (
+            ('_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE', 'mov r0, sp\nadd r1, sp, #12'),
+            ('_ZN2nn3hid21ShowControllerSupportERKNS0_20ControllerSupportArgE', 'add r0, sp, #12'),
+        ):
+            with self.subTest(name=name):
+                r = self.callback_fixture(name, f"""push {{r4,lr}}
+sub sp, sp, #24
+mov r4, #0x77
+str r4, [sp,#8]
+movw r4, #0x402
+strh r4, [sp,#12]
+{args}
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+cmp r0, #0x42
+bne bad
+ldr r0, [sp,#8]
+cmp r0, #0x77
+bne bad
+{('ldr r0,[sp]'+chr(10)+'cmp r0,#2'+chr(10)+'bne bad'+chr(10)+'ldr r0,[sp,#4]'+chr(10)+'cmp r0,#1'+chr(10)+'bne bad') if 'ResultInfo' in name else ''}
+mov r0, #42
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #24
+pop {{r4,pc}}""")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('authored controller support invoked', r.stderr)
+                self.assertIn('returned r0=0x2a', r.stderr)
+        for name in ('_ZN2nn3hid24GetSupportedNpadStyleSetEv', '_ZN2nn3hid18GetNpadJoyHoldTypeEv'):
+            r = self.callback_fixture(name)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('returned r0=0x1f', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_hid_style_event_and_single_state_pointer_arguments(self):
+        for name, size, bind in (('_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE', 0x40, True),
+                                 ('_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj', 0x28, False),
+                                 ('_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE', 0x60, False)):
+            with self.subTest(name=name):
+                args = 'mov r0, sp\nadd r1, sp, #8\nmov r2, #1' if bind else 'add r0, sp, #8\nmov r1, sp'
+                r = self.callback_fixture(name, f'''push {{r4, lr}}
+sub sp, sp, #112
+mov r0, #7
+str r0, [sp]
+mov r0, #0x77
+strb r0, [sp, #{8+size}]
+{args}
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+ldrb r0, [sp, #{7+size}]
+ldrb r1, [sp, #{8+size}]
+add r0, r0, r1
+add sp, sp, #112
+pop {{r4, pc}}''')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0xb9', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_hid_swap_receives_two_guest_references(self):
+        r = self.callback_fixture('_ZN2nn3hid18SwapNpadAssignmentERKjS2_', '''push {r4, lr}
+sub sp, sp, #8
+mov r0, #7
+str r0, [sp]
+mov r0, #8
+str r0, [sp, #4]
+mov r0, sp
+add r1, sp, #4
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+mov r0, #1
+add sp, sp, #8
+pop {r4, pc}''')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_hid_debug_keyboard_and_mouse_output_extents(self):
+        for name, size, count in (('_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE', 0x20, 0),
+                                  ('_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE', 0x30, 0),
+                                  ('_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi', 0x50, 2)):
+            with self.subTest(name=name):
+                r = self.callback_fixture(name, f'''push {{r4, lr}}
+sub sp, sp, #96
+mov r4, #0x77
+strb r4, [sp, #{size}]
+mov r0, sp
+mov r1, #{count}
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+ldrb r0, [sp, #{size-1}]
+ldrb r1, [sp, #{size}]
+add r0, r0, r1
+add sp, sp, #96
+pop {{r4, pc}}''')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0xb9', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_nvn_extended_shader_records_widen_control_and_extension(self):
         def records(image):
             struct.pack_into('<QIIQII', image, 0x900, 0x1122334455667788, 0x8000a00, 0xf1234567,

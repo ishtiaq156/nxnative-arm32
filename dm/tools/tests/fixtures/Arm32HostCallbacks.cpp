@@ -80,6 +80,20 @@ static uint8_t shader_program_ext(void* p,int n,const ShaderDataExtFixture* stag
         throw std::runtime_error("extended shader ABI mismatch");
     return 1;
 }
+static void debug_pad_state(void* p){memset(p,0,0x20);static_cast<uint8_t*>(p)[0x1f]=0x42;}
+static uint32_t hid_support(void* out,const int8_t* arg){
+    if(!arg || arg[0]!=2 || arg[1]!=4)throw std::runtime_error("controller support argument ABI mismatch");
+    if(out){uint32_t result[2]={2,1};memcpy(out,result,8);}
+    fprintf(stderr,"authored controller support invoked\n");return 0x42;
+}
+static uint32_t hid_support_no_result(const int8_t* arg){return hid_support(nullptr,arg);}
+static uint32_t hid_get_styles(){return 0x1f;}
+static void hid_bind_style(const uint32_t* id,void* event,int clear){if(*id!=7 || clear!=1)throw std::runtime_error("style event ABI mismatch");static_cast<uint8_t*>(event)[0x3f]=0x42;}
+static void hid_single_state(void* p,const uint32_t* id){if(*id!=7)throw std::runtime_error("controller state ABI mismatch");static_cast<uint8_t*>(p)[0x27]=0x42;}
+static void hid_motion_state(void* p,const uint32_t* id){if(*id!=7)throw std::runtime_error("motion state ABI mismatch");static_cast<uint8_t*>(p)[0x5f]=0x42;}
+static void hid_swap(const uint32_t* a,const uint32_t* b){if(*a!=7 || *b!=8)throw std::runtime_error("controller swap ABI mismatch");}
+static void keyboard_state(void* p){memset(p,0,0x30);static_cast<uint8_t*>(p)[0x2f]=0x42;}
+static int mouse_states(void* p,int n){if(n!=2)throw std::runtime_error("mouse count ABI mismatch");memset(p,0,0x28*n);static_cast<uint8_t*>(p)[0x28*n-1]=0x42;return n;}
 static void window_active_set(void* p,int count){if(!p || (count!=2 && count!=3))throw std::runtime_error("window active texture ABI mismatch");*static_cast<int*>(p)=count;}
 static int window_active_get(const void* p){return *static_cast<const int*>(p);}
 static uint8_t window_initialize(void* p,const void* builder){if(!p || !builder)throw std::runtime_error("window initialize ABI mismatch");*static_cast<int*>(p)=*static_cast<const int*>(builder);return 1;}
@@ -174,6 +188,16 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2oe10InitializeEv"))return reinterpret_cast<void*>(void_service);
     if(!strcmp(name,"_ZN2nn2oe25TryPopNotificationMessageEPj"))return reinterpret_cast<void*>(notification_service);
     if(!strcmp(name,"_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi"))return reinterpret_cast<void*>(vibration_batch);
+    if(!strcmp(name,"_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE"))return reinterpret_cast<void*>(debug_pad_state);
+    if(!strcmp(name,"_ZN2nn3hid24GetSupportedNpadStyleSetEv") || !strcmp(name,"_ZN2nn3hid18GetNpadJoyHoldTypeEv"))return reinterpret_cast<void*>(hid_get_styles);
+    if(!strcmp(name,"_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE"))return reinterpret_cast<void*>(hid_support);
+    if(!strcmp(name,"_ZN2nn3hid21ShowControllerSupportERKNS0_20ControllerSupportArgE"))return reinterpret_cast<void*>(hid_support_no_result);
+    if(!strcmp(name,"_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE"))return reinterpret_cast<void*>(hid_bind_style);
+    if(!strcmp(name,"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj"))return reinterpret_cast<void*>(hid_single_state);
+    if(!strcmp(name,"_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE"))return reinterpret_cast<void*>(hid_motion_state);
+    if(!strcmp(name,"_ZN2nn3hid18SwapNpadAssignmentERKjS2_"))return reinterpret_cast<void*>(hid_swap);
+    if(!strcmp(name,"_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE"))return reinterpret_cast<void*>(keyboard_state);
+    if(!strcmp(name,"_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi"))return reinterpret_cast<void*>(mouse_states);
     if(!strcmp(name,"_ZN2nn2fs22QueryMountRomCacheSizeEPm"))return reinterpret_cast<void*>(size_service);
     if(!strcmp(name,"_ZN2nn6applet23GetAppletResourceUserIdEv"))return reinterpret_cast<void*>(wide_service);
     if(!strcmp(name,"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi"))return reinterpret_cast<void*>(scalar_service);
