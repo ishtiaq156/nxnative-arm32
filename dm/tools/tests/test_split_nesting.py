@@ -215,6 +215,27 @@ class NestedZstd(unittest.TestCase):
 
 
 class MemberNames(unittest.TestCase):
+    def test_empty_aligned_member_past_eof_keeps_previous_shader(self):
+        # Pikmin 3 Deluxe has archives whose final zero-byte member starts at
+        # the next alignment boundary, beyond the end of the archive data.
+        archive = bytearray(fz.sarc([(b'program.bnsh', fz.bnsh()), (b'empty.bin', b'')]))
+        data_off = struct.unpack_from('<I', archive, 12)[0]
+        after_eof = len(archive) - data_off + 0x10
+        second_member = 0x14 + 12 + 16
+        struct.pack_into('<II', archive, second_member + 8, after_eof, after_eof)
+        self.assertEqual([name for name, _ in ss.sarc_members(archive)], ['program.bnsh', 'empty.bin'])
+        out = []
+        ss.scan_blob(bytes(archive), '/plant.szs', out)
+        self.assertEqual({stage for _, stage, *_ in out}, {'vs', 'ps'})
+
+    def test_nonempty_member_past_eof_still_rejected(self):
+        archive = bytearray(fz.sarc([(b'program.bnsh', fz.bnsh()), (b'bad.bin', b'')]))
+        data_off = struct.unpack_from('<I', archive, 12)[0]
+        beyond = len(archive) - data_off + 0x10
+        second_member = 0x14 + 12 + 16
+        struct.pack_into('<II', archive, second_member + 8, beyond, beyond + 1)
+        with self.assertRaisesRegex(SystemExit, 'lies outside'): list(ss.sarc_members(archive))
+
     def test_big_endian_archive_scans_named_shaders(self):
         shader = fz.bnsh()
         name = b'program.bnsh\0'

@@ -4868,8 +4868,8 @@ def yaz0(s, label='Yaz0'):
     return bytes(out[:n])
 
 def sarc_members(d, label='SARC'):
-    """(name, bytes) of each member of a SARC: the header, SFAT (its entries), SFNT (the names), then the data, where every member lies. A member range outside the data
-    (one spanning the whole archive would be scanned as the archive again, without end) is a damaged archive"""
+    """(name, bytes) of each member of a SARC: the header, SFAT (its entries), SFNT (the names), then the data. A nonempty member range outside
+    the data is damaged; an empty member may point past EOF to its aligned starting offset (Pikmin 3 Deluxe's .szs files)."""
     bom = d[6:8]
     if bom == b'\xff\xfe': order = '<'
     elif bom == b'\xfe\xff': order = '>'
@@ -4881,7 +4881,7 @@ def sarc_members(d, label='SARC'):
     entry = struct.Struct(order + 'IIII')
     for i in range(n):
         _, attr, s, e = entry.unpack_from(d, hl + 12 + entry.size * i)
-        if not s <= e <= len(d) - doff: red(f'{label}: SARC member {i} at {s:#x}..{e:#x} of the data lies outside its {len(d) - doff:#x} bytes')
+        if s > e or (s < e and e > len(d) - doff): red(f'{label}: SARC member {i} at {s:#x}..{e:#x} of the data lies outside its {len(d) - doff:#x} bytes')
         if attr >> 24:   # up to the name's own NUL: splitting the rest of the archive per member was quadratic (Fire Emblem Fortune's Weave's Layout/Common.arc.zst: 6 minutes)
             o = names + (attr & 0xffffff) * 4; z = d.find(b'\0', o)
             nm = d[o:z if z >= 0 else len(d)].decode('utf-8', 'replace')
