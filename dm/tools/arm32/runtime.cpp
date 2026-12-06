@@ -683,7 +683,20 @@ public:
             auto rank=[](const std::string& name){return name=="main"?0:name=="sdk"?2:1;};
             int ra=rank(a.name),rb=rank(b.name);
             if(ra!=rb)return ra<rb;
-            return ra==1 && a.name<b.name;
+            if(ra!=1)return false;
+            // Match profile_guess.load_order: compare decimal module indices,
+            // not their spellings (subsdk2 precedes subsdk10). Compare digit
+            // strings without integer overflow, retaining stable equal keys.
+            auto index=[](std::string_view name){
+                if(!name.starts_with("subsdk"))return std::string_view{};
+                name.remove_prefix(6);
+                if(name.find_first_not_of("0123456789")!=std::string_view::npos)
+                    return std::string_view{};
+                auto first=name.find_first_not_of('0');
+                return first==std::string_view::npos?std::string_view{}:name.substr(first);
+            };
+            auto ia=index(a.name),ib=index(b.name);
+            return ia.size()!=ib.size()?ia.size()<ib.size():ia<ib;
         });
         std::set<std::string> strong;
         // Match the original linear lookup exactly: first defined symbol in
