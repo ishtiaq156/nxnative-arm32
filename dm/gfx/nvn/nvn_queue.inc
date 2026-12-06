@@ -62,6 +62,8 @@ typedef struct nq_queue {
 static pthread_mutex_t nq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
+static pthread_once_t nq_stream_once = PTHREAD_ONCE_INIT;
+static int nq_stream_ready, nq_wall_only;
 static nq_queue *nq_queues;
 static _Atomic unsigned nq_pending_events;   // published NQ_EVENT or NVN_SYNC_GL waits not yet completed: while > 0, CPU/GL may still write uniforms for later submits before signaling
 enum { NQ_BPOOL_N = 8, NQ_BPOOL_MAX = 8u << 20 };
@@ -180,12 +182,15 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
 }
 typedef struct { uint64_t wall, cpu, instr, cycles, sys; } nq_cost;
 static nq_cost nq_cost_begin(void) {
+    if (nq_wall_only) return (nq_cost){.wall=now_ns()};
     nq_cost c={.wall=now_ns(),.cpu=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID),.sys=thr_sys_ns()};
     thr_counts(&c.instr,&c.cycles); return c;
 }
 static void nq_cost_end(nq_cost c) {
-    uint64_t dw=now_ns()-c.wall, dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu, ins, cyc; thr_counts(&ins,&cyc);
+    uint64_t dw=now_ns()-c.wall;
     atomic_fetch_add(&g_nvn_ns,dw); atomic_fetch_add(&g_sub_wall_ns,dw); atomic_fetch_add(&g_cum_sub_wall_ns,dw);
+    if (nq_wall_only) return;
+    uint64_t dc=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-c.cpu, ins, cyc; thr_counts(&ins,&cyc);
     atomic_fetch_add(&g_sub_cpu_ns,dc); atomic_fetch_add(&g_cum_sub_cpu_ns,dc);
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
@@ -401,7 +406,21 @@ static void *nq_worker(void *unused) {
     }
     return NULL;
 }
-static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+static void nq_start(void) {
+    const char *wall = getenv("DM_NVN_SUB_WALL_ONLY");
+    nq_wall_only = wall && !strcmp(wall,"1");
+    if(nq_wall_only) LOG("[nvn] submit timing: wall only (CPU/instruction/cycle/kernel counters disabled)");
+    pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t);
+}
+static void nq_stream_init(void) {
+    const char *ready=getenv("DM_NVN_SUB_STREAM_READY"), *stream=getenv("DM_NVN_SUB_STREAM"), *prep=getenv("DM_PSO_PREPARE");
+    if(!ready || strcmp(ready,"1") || !stream || strcmp(stream,"1") || !prep || strcmp(prep,"0") || getenv("DM_NVN_CAPTURE")) return;
+    // Latch the actual cached renderer modes, not just the environment.
+    dm_host_mutex_lock(&g_sub_mu);
+    nq_stream_ready=mtl_sub_stream_ready();
+    pthread_mutex_unlock(&g_sub_mu);
+    if(nq_stream_ready) LOG("[nvn] submit: fixed streamed publication without renderer lock");
+}
 // Only the producer touches the staged list. The worker takes nodes from first / last.
 static nq_node *nq_append(nq_job *j,unsigned kind) {
     nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed");
@@ -577,16 +596,20 @@ static void nq_enqueue(nq_queue *q,nq_job *j) { if(q->last) q->last->next=j; els
 // Publish the job before copying so the worker can replay closed nodes while
 // the game thread still owns the recording and copies its remaining commands.
 void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
-    pthread_once(&nq_once,nq_start); nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
+    pthread_once(&nq_once,nq_start); pthread_once(&nq_stream_once,nq_stream_init);
+    nq_job *j=calloc(1,sizeof *j); if(!j) die("queue job allocation failed"); j->receipt=nq_new();
     j->objects.klen=16; j->frame=dm_nvn_frame_count(); j->submitted=guest_ns();
     if (atomic_load_explicit(&nq_pending_events, memory_order_acquire)) j->waits = 1;   // an unresolved WaitEvent / GL sync ahead lets CPU/GL write uniforms before signaling
     // No scheduler lock while copying descriptors or resolving shader libraries.
-    dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); dm_host_work++; mtl_prepare(); dm_host_work--; nq_cost cost=nq_cost_begin();
-    int stream=mtl_sub_stream_on();
+    if(!nq_stream_ready) dm_host_mutex_lock(&g_sub_mu);
+    void *pool=objc_autoreleasePoolPush();
+    if(!nq_stream_ready) { dm_host_work++; mtl_prepare(); dm_host_work--; }
+    nq_cost cost=nq_cost_begin();
+    int stream=nq_stream_ready || mtl_sub_stream_on();
     if(stream) {
         j->open=1;
         pthread_mutex_lock(&nq_mu); nq_enqueue(nq_get(q),j); pthread_mutex_unlock(&nq_mu);
-        pthread_mutex_unlock(&g_sub_mu);
+        if(!nq_stream_ready) pthread_mutex_unlock(&g_sub_mu);
     }
     for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
     nq_cost_end(cost); objc_autoreleasePoolPop(pool);

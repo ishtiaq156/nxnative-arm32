@@ -113,6 +113,33 @@ int main(void) { @autoreleasepool {
     NVNsync sync;
     submit(0, record(&target, &reused, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 255, 0, 0), "original program draws red before reuse");
 
+    const char *ready=getenv("DM_NVN_SUB_STREAM_READY"), *stream=getenv("DM_NVN_SUB_STREAM"), *prep=getenv("DM_PSO_PREPARE");
+    int expect_ready=ready && !strcmp(ready,"1") && stream && !strcmp(stream,"1") && prep && !strcmp(prep,"0") && !getenv("DM_NVN_CAPTURE");
+    CHECK(nq_stream_ready==expect_ready,"stream-ready path requires fixed streaming and no foreground prepare");
+    const char *wall=getenv("DM_NVN_SUB_WALL_ONLY");
+    if(wall && !strcmp(wall,"1")) {
+        CHECK(nq_wall_only && atomic_load(&g_cum_sub_wall_ns)>0,"wall-only accounting retains submit wall time");
+        CHECK(!atomic_load(&g_cum_sub_cpu_ns) && !atomic_load(&g_cum_sub_instr) && !atomic_load(&g_cum_sub_cyc) && !atomic_load(&g_cum_sub_sys_ns),"wall-only accounting omits expensive counters");
+    }
+    if(expect_ready) {
+        NVNcommandHandle handle=record(&target,&stable_red,0,1,0);
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        nvn_queue_test_hold(1);
+        pthread_mutex_lock(&g_sub_mu);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            P(nvnQueueSubmitCommands)(&queues[0],1,&handle);
+            dispatch_semaphore_signal(done);
+        });
+        long blocked=dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,1000000000ll));
+        pthread_mutex_unlock(&g_sub_mu);
+        if(blocked) require(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,3000000000ll)),"submit worker retired");
+        CHECK(!blocked,"fixed streamed submit publishes while replay mutex is held");
+        P(nvnSyncInitialize)(&sync,&device);
+        P(nvnQueueFenceSync)(&queues[0],&sync,NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE,0);
+        nvn_queue_test_hold(0); finish(&sync);
+        CHECK(pixels(0,255,0,0),"unlocked publication preserves recorded pixels");
+    }
+
     const char *batch=getenv("DM_LOCAL_QUEUE_BATCH");
     if (batch && atoi(batch)>1 && !getenv("DM_NVN_CAPTURE")) {
         puts("CASE bounded draw-only grouping preserves independent targets and receipt boundaries");

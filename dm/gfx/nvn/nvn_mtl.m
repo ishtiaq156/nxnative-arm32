@@ -10693,10 +10693,18 @@ static uint8_t prog_stage_mask(const prog_t *p) {
     return m;
 }
 // The submit thread reads the switch under g_sub_mu and latches it for the job.
-int mtl_sub_stream_on(void) {
+static int sub_stream_mode(void) {
     static int mode = -1;
     if (mode < 0) mode = getenv("DM_NVN_CAPTURE") ? 0 : sw_mode("DM_NVN_SUB_STREAM", 1);
-    return sw_on(mode);
+    return mode;
+}
+int mtl_sub_stream_on(void) {
+    return sw_on(sub_stream_mode());
+}
+// Called under g_sub_mu. A/B streaming and foreground prepare still need
+// the original submit-side lock; the fixed streamed path does neither.
+int mtl_sub_stream_ready(void) {
+    return sub_stream_mode() == 1 && !prepare_on();
 }
 // A submitted descriptor and a queue binding pin the program by its serial (own_prog_pin; mtl_prog_release and mtl_prog_unpin are nvn_owner.m's)
 // Replay can resolve a program from the owned serial and shader keys.
