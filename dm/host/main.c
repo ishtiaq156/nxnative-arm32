@@ -13,6 +13,7 @@
 #ifdef DM_ARM32_RUNTIME
 #include "hle.h"
 #include "../tools/arm32/runtime.h"
+#include "movie_foreign.h"
 void *dm_forced_symbol(const char *name);
 void dm_loader_thread_keys_init(void);
 void dm_foreign_sdk_image(const void*,size_t);
@@ -215,7 +216,7 @@ int main(int argc, char **argv) {
         g_t0_ns = proc_start_mono_ns(); flags_init();crash_install();
         {void crash_set_dump_hook(void (*)(void));void svc_thread_dump(void);crash_set_dump_hook(svc_thread_dump);}
         uint64_t guest_ns(void);
-        const struct dm_arm32_host bridge = {guest_ns, arm32_log, front_progress, front_run, front_guest_exit_status, dm_forced_symbol, arm32_init_thread, svc_thread, dm_system_event_backend, dm_foreign_sdk_image, dm_thread_foreign_entry, nvn_fmt_bpb, arm32_pcm_open, arm32_pcm_write, arm32_pcm_close, dm_thread_mark_host};
+        const struct dm_arm32_host bridge = {guest_ns, arm32_log, front_progress, front_run, front_guest_exit_status, dm_forced_symbol, arm32_init_thread, svc_thread, dm_system_event_backend, dm_foreign_sdk_image, dm_thread_foreign_entry, nvn_fmt_bpb, arm32_pcm_open, arm32_pcm_write, arm32_pcm_close, dm_thread_mark_host, dm_movie_foreign_backend};
         return dm_arm32_run(argv[1], &bridge, getenv("DM_ARM32_VALIDATE_ONLY") != NULL);
     }
 #endif

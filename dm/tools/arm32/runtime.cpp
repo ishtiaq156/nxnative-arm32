@@ -5,6 +5,7 @@
 #include "core_turn_queue.h"
 #include "core_executor.h"
 #include "audio_command_layout.h"
+#include "../../host/movie_foreign.h"
 #include "../../gfx/nvn/nvn_protos.h"
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -71,7 +72,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -210,6 +211,32 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf",false,ServiceAdapter::AudioOutOp},
     {"_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
     {"_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeE",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderD0Ev",false,ServiceAdapter::MovieDecoder, "_ZN5movie7DecoderD1Ev"},
+    {"_ZN5movie7DecoderD1Ev",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7DecoderD2Ev",false,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder5StartEv",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder4StopEv",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder5ResetEv",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder5FlushEv",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder23AcquireInputBufferIndexEPiS1_",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder24SendInputBufferForDecodeEiiixj",true,ServiceAdapter::MovieDecoder, "_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj"},
+    {"_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPxPjS1_",true,ServiceAdapter::MovieDecoder, "_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_"},
+    {"_ZN5movie7Decoder15GetOutputFormatEPNS_9MediaDataE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder15GetOutputBufferEiPNS_6BufferEPNS_9MediaDataE",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder24ReleaseOutputBufferIndexEi",true,ServiceAdapter::MovieDecoder},
+    {"_ZN5movie7Decoder12GetLastErrorEv",true,ServiceAdapter::MovieDecoder},
     {"_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE",false,ServiceAdapter::AudioClose},
     {"_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv",true,ServiceAdapter::AudioExecute},
     {"_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb",false,ServiceAdapter::Int1},
@@ -303,7 +330,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     Dynarmic::ExclusiveMonitor monitor{4};
     std::unique_ptr<Dynarmic::A32::Jit> cpu,audio_cpu;std::array<std::unique_ptr<Dynarmic::A32::Jit>,2> worker_cpus;
     u64 imported=0,cached_total=0;std::atomic<u64> ticks{0},code_reads{0},module_code_reads{0};
-    enum class Event{None,Return,Initializers,HostService,Kernel,AudioLoop};
+    enum class Event{None,Return,Initializers,HostService,Kernel,AudioLoop,MovieLoop};
     struct ThreadState{
         CoreTurnQueue::Waiter turn_waiter;
         Dynarmic::A32::Jit* core=nullptr;unsigned core_index=0;
@@ -652,6 +679,7 @@ public:
             bool original=binding.adapter==ServiceAdapter::AudioWorkSize || binding.adapter==ServiceAdapter::AudioOpen || binding.adapter==ServiceAdapter::AudioInit || binding.adapter==ServiceAdapter::AudioConfig || binding.adapter==ServiceAdapter::AudioClose || binding.adapter==ServiceAdapter::AudioExecute;
             bool memory=binding.adapter>=ServiceAdapter::MemoryCopy;
             if(memory && !native_memory)continue;
+            if(binding.adapter==ServiceAdapter::MovieDecoder && !host.movie_backend)continue;
             if(globals.count(binding.name)){
                 auto fn=host.forced_symbol?host.forced_symbol(binding.native_name?binding.native_name:binding.name):nullptr;
                 if(!fn && !original && !memory)continue;
@@ -680,7 +708,7 @@ public:
         map(ObjectTokenBase,65536,1,"native object tokens");
         map(NvnCallBase,65536,5,"NVN call adapters");
         auto& trampoline=map(ReturnPC,4096,5,"host return callbacks");
-        for(unsigned i=0;i<4;i++){u32 code[]={0xefffff00u+i,0xe12fff1e};memcpy(trampoline.data+i*16,code,8);}
+        for(unsigned i=0;i<5;i++){u32 code[]={0xefffff00u+i,0xe12fff1e};memcpy(trampoline.data+i*16,code,8);}
         for(size_t i=0;i<service_functions.size();i++)if(service_active[i]) {
             u32 code[]={0xefff0100u+u32(i),0xe12fff1e};memcpy(trampoline.data+0x100+8*i,code,8);
         }
@@ -736,6 +764,7 @@ public:
             if(!fault.empty())throw std::runtime_error(fault);
             if(event==Event::Return)return;
             if(event==Event::AudioLoop){event=Event::None;audio_loop();continue;}
+            if(event==Event::MovieLoop){event=Event::None;movie_loop();continue;}
             if(event==Event::Kernel){event=Event::None;dispatch_svc(t.pending_kernel);continue;}
             if(event==Event::HostService){event=Event::None;if(pending_nvn)invoke_nvn(pending_service);else invoke_service(pending_service);continue;}
             if(event==Event::Initializers){
@@ -761,6 +790,7 @@ public:
         if(host.init_thread){main_handle=host.init_thread();u64 regs[32]={main_handle,main_priority};if(host.thread_svc)host.thread_svc(0x0d,regs);}
         if(host.system_event_backend)host.system_event_backend(event_create,event_writable);
         if(host.thread_backend)host.thread_backend(foreign_thread_entry);
+        if(host.movie_backend)movie_init_backend();
         u32 start=lookup("_ZN2nn4init5StartEjjPFvvES2_");if(!start)throw std::runtime_error("SDK has no supported ARM32 Start ABI");log("Entering original ARM32 nn::init::Start");call(start,{main_handle,0,CallbackA,CallbackB});log("ARM32 Start returned r0="+hex(regs()[0]));}
     std::optional<u32> MemoryReadCode(u32 a)override{
         code_reads++;try{for(auto& m:modules)if(a>=m.base && u64(a)+4<=u64(m.base)+m.text){module_code_reads++;return read<u32>(a);}
@@ -915,6 +945,7 @@ public:
     // allocator callback can enter guest code without recursively calling Jit::Run.
     #include "audio_adapters.inc"
     #include "audio_out_adapters.inc"
+    #include "movie_adapters.inc"
     bool memory_service(size_t i){
         auto& r=regs();auto kind=ServiceBindings[i].adapter;
         // AEABI set orders its length before its fill byte; C memset orders
@@ -971,6 +1002,7 @@ public:
                 case ServiceAdapter::MiiIndex:r[0]=reinterpret_cast<u32(*)(void*,void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],4,true),pointer(r[2],88,false));break;
 
                 case ServiceAdapter::Float2:reinterpret_cast<void(*)(float,float)>(fn)(float_arg(0),float_arg(1));break;
+                case ServiceAdapter::MovieDecoder:movie_service(binding,fn,r);break;
                 case ServiceAdapter::AudioOutOpen:case ServiceAdapter::AudioOutList:
                 case ServiceAdapter::AudioOutOp:case ServiceAdapter::AudioOutAppend:
                 case ServiceAdapter::AudioOutRelease:
@@ -1298,11 +1330,12 @@ public:
     void CallSVC(u32 svc)override{
         auto& t=thread();auto& event=t.event;auto& pending_service=t.pending_service;auto& pending_nvn=t.pending_nvn;
         auto& r=regs();u32 pc=r[15] - (this->cpsr()&0x20 ? 2 : 4);
-        if(svc>=0xffff00 && svc<=0xffff03 && pc==ReturnPC+(svc-0xffff00)*16){
+        if(svc>=0xffff00 && svc<=0xffff04 && pc==ReturnPC+(svc-0xffff00)*16){
             if(svc==0xffff00){event=Event::Return;halt();}
             else if(svc==0xffff01){rtld_initialized=true;log("rtld initialization callback");}
             else if(svc==0xffff02){event=Event::Initializers;halt();}
-            else{event=Event::AudioLoop;halt();}return;
+            else if(svc==0xffff03){event=Event::AudioLoop;halt();}
+            else{event=Event::MovieLoop;halt();}return;
         }
         if(cached_cpu_maps && inline_nvn && inline_buffer_map && svc>=0xfe0000 && svc<0xfe2000){
             for(auto& binding:cpu_map_entries){auto* entry=binding.load(std::memory_order_acquire);

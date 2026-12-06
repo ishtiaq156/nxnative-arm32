@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+struct dm_movie_foreign_ops;
 struct dm_arm32_host {
     uint64_t (*clock_ns)(void);
     void (*log)(const char*);
@@ -22,6 +23,7 @@ struct dm_arm32_host {
     void (*pcm_write)(void*,const int16_t*,size_t); // Stereo frames; paced by actual output releases.
     void (*pcm_close)(void*);
     void (*mark_host_thread)(void);
+    void (*movie_backend)(const struct dm_movie_foreign_ops *);
 };
 int dm_arm32_run(const char *directory, const struct dm_arm32_host *host, int validate_only);
 #ifdef __cplusplus

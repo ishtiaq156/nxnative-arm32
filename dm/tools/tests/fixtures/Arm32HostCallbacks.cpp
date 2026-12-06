@@ -1,5 +1,6 @@
 // Authored host callbacks for ARM32 ABI tests. No game code or assets.
 #include "runtime.h"
+#include "../../../host/movie_foreign.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -79,6 +80,39 @@ static AudioOutTestDesc* audio_out_release(void* g){
 }
 static uint64_t audio_out_played(const void* g){if(g!=audio_out_key)throw std::runtime_error("AudioOut played key");return 0x123456789abcdef0ull;}
 static void audio_out_close(void* g){if(g!=audio_out_key || audio_out_pending)throw std::runtime_error("AudioOut close key/queue mismatch");audio_out_key=nullptr;static_cast<uint32_t*>(g)[3]=1;fprintf(stderr,"authored AudioOut lifecycle passed\n");}
+static dm_movie_foreign_ops movie_ops{};
+static void movie_backend(const dm_movie_foreign_ops* ops){movie_ops=*ops;}
+static void** movie_key=nullptr;
+static void* movie_input=nullptr;
+static void movie_ctor(void** self,int type,int fmt,int mode,int priority){
+    if(movie_key || type!=1 || fmt!=4 || mode!=1 || priority!=31 || !movie_ops.signal)throw std::runtime_error("movie constructor ABI mismatch");
+    movie_key=self;self[1]=reinterpret_cast<void*>(0x100000011ull);
+    movie_input=movie_ops.allocate_input(4096);if(!movie_input)throw std::runtime_error("movie input allocation failed");
+    memcpy(movie_input,"MOVI",4);
+}
+static int movie_events(void** self,void* events){
+    if(self!=movie_key || !events || uintptr_t(events)>UINT32_MAX)throw std::runtime_error("movie events ABI mismatch");
+    auto* ev=movie_ops.event_at(events,0);if(!ev || movie_ops.event_at(events,1))throw std::runtime_error("movie event array layout mismatch");
+    movie_ops.signal(ev);return 0;
+}
+static int movie_get_input(void** self,int i,void* buffer){
+    if(self!=movie_key || i!=3 || !buffer)throw std::runtime_error("movie input ABI mismatch");
+    movie_ops.set_data(buffer,movie_input,4096);movie_ops.set_range(buffer,0,4);
+    return 0;
+}
+static int movie_send(void** self,int i,int off,int size,int64_t pts,uint32_t flags){
+    if(self!=movie_key || i!=3 || off!=7 || size!=99 || pts!=0x123456789abcdef0ll || flags!=4)throw std::runtime_error("movie packet ABI mismatch");
+    if(memcmp(movie_input,"DATA",4))throw std::runtime_error("movie guest mapping did not share decoder bytes");
+    return 0x42;
+}
+static int movie_acquire(void** self,int* i,int64_t* t,uint32_t* f,int* left){
+    if(self!=movie_key)throw std::runtime_error("movie output key mismatch");
+    *i=8;*t=0x1122334455667788ll;*f=4;*left=2;return 0;
+}
+static void movie_destroy(void** self){
+    if(self!=movie_key || self[1]!=reinterpret_cast<void*>(0x100000011ull))throw std::runtime_error("movie shadow object lifetime mismatch");
+    movie_ops.free_input(movie_input);movie_input=nullptr;movie_key=nullptr;self[1]=nullptr;fprintf(stderr,"authored movie decoder ABI passed\n");
+}
 static uint32_t audio_device_event(void* event){static_cast<uint8_t*>(event)[0x3f]=0x42;return 0x499;}
 static void audio_device_name(void* name){memset(name,0,0x100);static_cast<uint8_t*>(name)[0xff]=0x42;}
 static int audio_device_names(void* names,int count){if(count==0 && !names)return 0;if(count!=2 || !names)throw std::runtime_error("audio device count ABI mismatch");audio_device_name(names);return 1;}
@@ -255,6 +289,12 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
     if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
     if(!strcmp(name,"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_posix);
+    if(!strcmp(name,"_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi"))return reinterpret_cast<void*>(movie_ctor);
+    if(!strcmp(name,"_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE"))return reinterpret_cast<void*>(movie_events);
+    if(!strcmp(name,"_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE"))return reinterpret_cast<void*>(movie_get_input);
+    if(!strcmp(name,"_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj"))return reinterpret_cast<void*>(movie_send);
+    if(!strcmp(name,"_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_"))return reinterpret_cast<void*>(movie_acquire);
+    if(!strcmp(name,"_ZN5movie7DecoderD1Ev"))return reinterpret_cast<void*>(movie_destroy);
     if(!strcmp(name,"_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE"))return reinterpret_cast<void*>(audio_out_open);
     if(!strcmp(name,"_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_name);
     if(!strcmp(name,"_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_start);
@@ -282,6 +322,7 @@ static void* resolve(const char* name){
     return nullptr;
 }
 int main(int argc,char** argv){if(argc!=2)return 2;native_service_identity=true;dm_arm32_host host={clock_ns,log,progress,run,finish,resolve};
+    if(getenv("ARM32_TEST_MOVIE"))host.movie_backend=movie_backend;
     if(getenv("ARM32_TEST_THREADS")){host.init_thread=init_thread;host.thread_svc=thread_service;host.thread_backend=set_worker;}
     const char* mode=getenv("ARM32_TEST_BUFFER_MAP");
     if(mode && !strcmp(mode,"guarded")){

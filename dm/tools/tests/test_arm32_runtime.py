@@ -1750,6 +1750,158 @@ broken: udf #0''')
         self.assertEqual(r.stderr.count('linked '), 3, r.stderr)
         self.assertIn('virtual CPU=1', r.stderr)
 
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_movie_decoder_shadow_event_and_wide_timestamp(self):
+        names = [
+            '_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi',
+            '_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE',
+            '_ZN5movie7Decoder24SendInputBufferForDecodeEiiixj',
+            '_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPxPjS1_',
+            '_ZN5movie7DecoderD1Ev', '_ZTVN5movie7DecoderE',
+            '_ZN2nn2os11SignalEventEPNS0_9EventTypeE',
+            '_ZN5movie7Decoder14GetInputBufferEiPNS_6BufferE',
+            '_ZN5movie6Buffer18SetDataAndCapacityEPvj', '_ZN5movie6Buffer8SetRangeEii']
+        def mutate(image):
+            # The event callback is original ARM code, not a native pointer.
+            struct.pack_into('<I', image, 0x900+32+16*5+4, 0x1080)
+            struct.pack_into('<I', image, 0x900+32+16*6+4, 0x380)
+            struct.pack_into('<III', image, 0x380, 0xe3a01042, 0xe5801000, 0xe12fff1e)
+            struct.pack_into('<I', image, 0x900+32+16*8+4, 0x390)
+            struct.pack_into('<III', image, 0x390, 0xe5801000, 0xe5802004, 0xe12fff1e)
+            struct.pack_into('<I', image, 0x900+32+16*9+4, 0x3a0)
+            struct.pack_into('<III', image, 0x3a0, 0xe5801008, 0xe580200c, 0xe12fff1e)
+        # Use the fixture's original code path for the SDK signal callback.
+        r = self.callback_fixture(names, """push {r4-r8,lr}
+sub sp, sp, #64
+movw r4, #0x1020
+movt r4, #0x800
+add r5, sp, #16
+add r6, sp, #32
+mov r0, #0x77
+str r0, [r5, #8]
+mov r0, #31
+str r0, [sp]
+mov r0, r5
+mov r1, #1
+mov r2, #4
+mov r3, #1
+ldr ip, [r4]
+blx ip
+cmp r0, r5
+bne bad
+ldr r0, [r5]
+movw r1, #0x1088
+movt r1, #0x800
+cmp r0, r1
+bne bad
+ldr r0, [r5, #4]
+cmp r0, r5
+bne bad
+ldr r0, [r5, #8]
+cmp r0, #0x77
+bne bad
+add r7, sp, #48
+mov r0, #0
+str r0, [r7]
+str r0, [r6, #4]
+str r0, [r6, #8]
+str r0, [r6, #12]
+str r7, [r6]
+mov r0, r5
+mov r1, r6
+ldr ip, [r4, #4]
+blx ip
+ldr r0, [r7]
+cmp r0, #0x42
+bne bad
+mov r0, r5
+mov r1, #3
+mov r2, r6
+ldr ip, [r4, #28]
+blx ip
+cmp r0, #0
+bne bad
+ldr r8, [r6]
+ldr r0, [r6, #4]
+cmp r0, #4096
+bne bad
+ldr r0, [r6, #8]
+cmp r0, #0
+bne bad
+ldr r0, [r6, #12]
+cmp r0, #4
+bne bad
+ldr r0, [r8]
+movw r1, #0x4f4d
+movt r1, #0x4956
+cmp r0, r1
+bne bad
+movw r0, #0x4144
+movt r0, #0x4154
+str r0, [r8]
+movw r0, #0xdef0
+movt r0, #0x9abc
+str r0, [sp]
+movw r0, #0x5678
+movt r0, #0x1234
+str r0, [sp, #4]
+mov r0, #4
+str r0, [sp, #8]
+mov r0, r5
+mov r1, #3
+mov r2, #7
+mov r3, #99
+ldr ip, [r4, #8]
+blx ip
+cmp r0, #0x42
+bne bad
+add r0, r6, #4
+str r0, [sp]
+mov r0, r5
+mov r1, r6
+mov r2, r7
+add r3, r6, #8
+ldr ip, [r4, #12]
+blx ip
+cmp r0, #0
+bne bad
+ldr r0, [r6]
+cmp r0, #8
+bne bad
+ldr r0, [r6, #4]
+cmp r0, #2
+bne bad
+ldr r0, [r6, #8]
+cmp r0, #4
+bne bad
+ldr r0, [r7]
+movw r1, #0x7788
+movt r1, #0x5566
+cmp r0, r1
+bne bad
+ldr r0, [r7, #4]
+movw r1, #0x3344
+movt r1, #0x1122
+cmp r0, r1
+bne bad
+mov r0, r5
+ldr ip, [r4, #16]
+blx ip
+ldr r0, [r5, #4]
+cmp r0, #0
+bne bad
+mov r0, #0x42
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #64
+pop {r4-r8,pc}""", env=dict(os.environ, ARM32_TEST_MOVIE='1'), mutate=mutate, extended=True, extra_seeds=(0x380,0x390,0x3a0))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored movie decoder ABI passed', r.stderr)
+        self.assertIn('returned r0=0x42', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_audio_out_descriptor_lifecycle(self):
         names = ['_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE', '_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE', '_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE', '_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE', '_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE', '_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE', '_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE', '_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE']
         r = self.callback_fixture(names, '''push {r4-r8,lr}

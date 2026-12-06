@@ -2,6 +2,7 @@
 // The host has no nvdrv: the SDK aborts when the decoder thread opens the device. Extractor::SetDataSource returns 0x1000 (the same code the SDK returns when it has no implementation object); Engage's Unity demuxes WebM itself and does not use it.
 // The host takes over Decoder (below; VP8 / VP9 are decoded with libvpx, H.264 with VideoToolbox in hle_movie_avc.c, Vorbis audio with stb_vorbis): Engage's movies are 103 VP9 WebM files under RomFS/Data/StreamingAssets/Movie (2.7 GB, no audio track), and the game does not go on until the opening movie S01F has played.
 #include "hle.h"
+#include "movie_foreign.h"
 #include <arm_neon.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -125,6 +126,18 @@ static struct {
     void *(*nvn_sync)(const void *buf);   // used only by the native texture mode; Engage's subsdk0 has it too, but it is not required
     int native_color_keys;
 } G;
+
+static dm_movie_foreign_ops foreign_movie;
+void dm_movie_foreign_backend(const dm_movie_foreign_ops *ops) {
+    if (!ops) return;
+    foreign_movie = *ops;
+    G.signal = ops->signal;
+    G.set_data = ops->set_data; G.set_range = ops->set_range;
+    G.data = ops->data; G.cap = ops->cap; G.size = ops->size;
+    G.set_i32 = ops->set_i32; G.set_str = ops->set_str; G.set_rect = ops->set_rect;
+    G.find_i32 = ops->find_i32; G.find_buf = ops->find_buf;
+    G.nvn_sync = ops->nvn_sync; G.native_color_keys = ops->native_color_keys;
+}
 
 // The movie signal of the frame step (hle_nvn.c fps_step_cap and high_cap_tick). The players of the games it steps take one picture per game frame rather than by the picture's time,
 // so the step must follow the movie's picture rate, whatever the cap: Breath of the Wild's movies (VP9 1080p, 30 pictures a second, nn::movie) went at twice their speed at 60 and left
@@ -262,6 +275,12 @@ static int ev_ok(const void *p) {
 // the Decoder constructor: leftover values such as 0xe00000010, sometimes 0 or a stray pointer), so the entry is read at signal time; when it is not an event (any longer), the event it held
 // at registration is used, if any
 static void md_event(mdec_t *d, int i) {   // 0 input 1 output 2 format 3 error
+    if (foreign_movie.event_at) {
+        void *p = d->evc ? foreign_movie.event_at(d->evc, i) : NULL;
+        if (!p) p = d->ev[i];
+        if (p) G.signal(p);
+        return;
+    }
     void *p = NULL; vm_size_t got = 0;
     if (d->evc && (vm_read_overwrite(mach_task_self(), (vm_address_t)&d->evc[i], sizeof p, (vm_address_t)&p, &got) != KERN_SUCCESS || got != sizeof p)) p = NULL;
     void *live = p;
@@ -281,7 +300,11 @@ static struct { void *d; int ev; uint64_t due; } g_dfq[64]; static int g_ndfq, g
 static void md_defer_body(void *arg);
 static void md_defer_at(void *d, int ev, uint64_t due) {
     dm_host_lock(&g_dfmu);
-    if (!g_dfthr) { g_dfthr = 1; dm_guest_thread_spawn(md_defer_body, NULL, 16, 64 << 10); }
+    if (!g_dfthr) {
+        g_dfthr = 1;
+        if (foreign_movie.spawn) foreign_movie.spawn(md_defer_body, NULL, 16, 64 << 10);
+        else dm_guest_thread_spawn(md_defer_body, NULL, 16, 64 << 10);
+    }
     for (int i = 0; i < g_ndfq; i++) if (g_dfq[i].d == d && g_dfq[i].ev == ev && g_dfq[i].due <= due) { pthread_mutex_unlock(&g_dfmu); return; }   // already due by then
     if (g_ndfq < 64) g_dfq[g_ndfq++] = (__typeof__(g_dfq[0])){d, ev, due};
     else LOG("[RED] movie: deferred event queue full, dropping one");
@@ -674,7 +697,7 @@ static void md_pump(mdec_t *d) {
 
 HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", "movie decoder: host implementation (no NVIDIA hardware decoder; VP8 / VP9 with libvpx, AVC with VideoToolbox)",
           void, h_movie_Decoder, void **self, int type, int fmt, int mode, int prio) {
-    static void *vt; if (!vt) { uint8_t *t = guest_sym("_ZTVN5movie7DecoderE"); if (!t) die("movie: missing the vtable of movie::Decoder"); vt = t + 0x10; }
+    static void *vt; if (!foreign_movie.signal && !vt) { uint8_t *t = guest_sym("_ZTVN5movie7DecoderE"); if (!t) die("movie: missing the vtable of movie::Decoder"); vt = t + 0x10; }
     md_syms();
     self[0] = vt; self[1] = NULL;
     // Only video (AVC / VP8 / VP9 = 1..3): NV12 output (Engage's Unity, CPU buffers), or RGBA output into the client's NVN texture (mode 2: Metroid Dread's VP9, Monster Hunter Rise's AVC);
@@ -705,7 +728,7 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     // A video slot is allocated when first used, so the 8 more cost a greedy player 24 MB of NV12 at 1080p (64 MB as RGBA)
     d->nout = !audio ? MD_NOUT_VIDEO : type == MD_TYPE_AAC ? MD_NOUT_AAC : MD_NOUT;
     d->ninfree = md_input_count(d);
-    for (int i = 0; i < d->ninfree; i++) { d->in[i] = malloc(MD_INCAP); d->infree[i] = i; }
+    for (int i = 0; i < d->ninfree; i++) { d->in[i] = foreign_movie.allocate_input ? foreign_movie.allocate_input(MD_INCAP) : malloc(MD_INCAP); if (!d->in[i]) die("movie: input allocation failed"); d->infree[i] = i; }
     pthread_mutex_init(&d->pkm, NULL); pthread_cond_init(&d->pkc, NULL);
     if (!audio) { if (pthread_create(&d->pk, NULL, md_pump_thread, d)) die("movie: failed to create the decoder's thread"); d->pk_on = 1; }
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
@@ -747,7 +770,7 @@ static void md_free(void **self) {
         (unsigned long long)d->dec_n, d->dec_n ? d->dec_ns / 1e6 / d->dec_n : 0.0, d->dec_max / 1e6);
     dm_host_lock(&d->dmu); md_job(d, MDJ_QUIT); pthread_mutex_unlock(&d->dmu);
     pthread_join(d->wk, NULL);
-    for (int i = 0; i < md_input_count(d); i++) free(d->in[i]);
+    for (int i = 0; i < md_input_count(d); i++) { if (foreign_movie.free_input) foreign_movie.free_input(d->in[i]); else free(d->in[i]); }
     for (int k = 0; k < MD_NOUT; k++) free(d->out[k].frm);
     free(d->bgra); free(d->vhdr[0]); free(d->vhdr[1]); free(d->hold);
     pthread_mutex_destroy(&d->pkm); pthread_cond_destroy(&d->pkc);
@@ -788,9 +811,9 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
 HLE_FORCE("_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE", "movie decoder: register client events", int, h_movie_RegEv, void **self, void **ev) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     int late = 0;
-    for (int i = 0; i < 4; i++) { d->ev[i] = ev && ev_ok(ev[i]) ? ev[i] : NULL; late += !d->ev[i]; }
+    for (int i = 0; i < 4; i++) { d->ev[i] = !ev ? NULL : foreign_movie.event_at ? foreign_movie.event_at(ev, i) : ev_ok(ev[i]) ? ev[i] : NULL; late += !d->ev[i]; }
     d->evc = ev;
-    MD_TRACE(d, 1, "RegisterClientEvents: %p %p %p %p%s", ev ? ev[0] : 0, ev ? ev[1] : 0, ev ? ev[2] : 0, ev ? ev[3] : 0, late ? " (not all events yet: each entry is read when it is signalled)" : "");
+    MD_TRACE(d, 1, "RegisterClientEvents: %p %p %p %p%s", d->ev[0], d->ev[1], d->ev[2], d->ev[3], late ? " (not all events yet: each entry is read when it is signalled)" : "");
     return 0;
 }
 HLE_FORCE("_ZN5movie7Decoder5StartEv", "movie decoder start: all inputs empty, notify the client", int, h_movie_Start, void **self) {
@@ -1032,7 +1055,7 @@ static int md_rendered(mdec_t *d, int i) {
 }
 static int md_out_tex(mdec_t *d, int i, void *buf) {
     // SDK 4's Buffer has no sync object (Dark Souls Remastered's subsdk0 exports no GetNvnSync): the game reads the texture once GetOutputBuffer returns, which the CPU write already satisfies
-    static int sync_looked; if (!sync_looked) { G.nvn_sync = guest_sym("_ZNK5movie6Buffer10GetNvnSyncEv"); sync_looked = 1; }
+    static int sync_looked; if (!foreign_movie.signal && !sync_looked) { G.nvn_sync = guest_sym("_ZNK5movie6Buffer10GetNvnSyncEv"); sync_looked = 1; }
     // Native output is an opaque texture object, not a byte buffer. MK11's
     // NX64Render_AsyncTexture::Internal_CreateRHI passes its texture and capacity
     // zero to SetDataAndCapacity; the SDK consumer uses the pointer, not Capacity.
