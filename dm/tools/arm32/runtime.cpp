@@ -71,7 +71,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -170,6 +170,9 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn7account10InitializeEv",false},
     {"_ZN2nn7account12GetUserCountEPi",true,ServiceAdapter::Out32},
     {"_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE",true,ServiceAdapter::UserOpen},
+    {"_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE",true,ServiceAdapter::UserTryOpen},
+    {"_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE",true,ServiceAdapter::UserOpenUid},
+    {"_ZN2nn7account9CloseUserERKNS0_10UserHandleE",false,ServiceAdapter::UserClose},
     {"_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE",true,ServiceAdapter::UserId},
     {"_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
     {"_ZN2nn5audio29IsValidAudioRendererParameterERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
@@ -1060,19 +1063,32 @@ public:
                 }
                 case ServiceAdapter::Out32:
                     r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],4,true));break;
-                case ServiceAdapter::UserOpen:{
-                    u32 out=r[0];pointer(out,4,true);std::array<u64,3> handle{};
-                    u32 rc=reinterpret_cast<u32(*)(void*)>(fn)(handle.data());
-                    if(!rc){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                case ServiceAdapter::UserOpen:case ServiceAdapter::UserTryOpen:case ServiceAdapter::UserOpenUid:{
+                    // A32 UserHandle is a 16-byte UID followed by a 32-bit session word.
+                    // Preserve the UID for inline SDK accessors and copies; only the session is tokenized.
+                    u32 out=r[0];pointer(out,20,true);std::array<u64,3> handle{};
+                    bool attempt=binding.adapter==ServiceAdapter::UserTryOpen;
+                    u32 rc=binding.adapter==ServiceAdapter::UserOpenUid?
+                        reinterpret_cast<u32(*)(void*,const void*)>(fn)(handle.data(),pointer(r[1],16,false)):
+                        reinterpret_cast<u32(*)(void*)>(fn)(handle.data());
+                    if(attempt?rc!=0:rc==0){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
                         if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
-                        token=next_object;next_object+=16;user_handles.emplace(token,handle);}write<u32>(out,token);}
+                        token=next_object;next_object+=16;user_handles.emplace(token,handle);}
+                        write<u64>(out,handle[0]);write<u64>(out+8,handle[1]);write<u32>(out+16,token);}
                     r[0]=rc;break;
                 }
                 case ServiceAdapter::UserId:{
-                    auto* out=pointer(r[0],16,true);u32 token=read<u32>(r[1]);std::array<u64,3> handle;
-                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=user_handles.find(token);
-                        if(it==user_handles.end())throw std::runtime_error("invalid ARM32 user handle");handle=it->second;}
+                    auto* out=pointer(r[0],16,true);pointer(r[1],16,false);
+                    std::array<u64,3> handle{read<u64>(r[1]),read<u64>(r[1]+8),0};
                     r[0]=reinterpret_cast<u32(*)(void*,const void*)>(fn)(out,handle.data());break;
+                }
+                case ServiceAdapter::UserClose:{
+                    pointer(r[0],20,false);u32 token=read<u32>(r[0]+16);
+                    std::array<u64,3> handle{};bool found=false;
+                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=user_handles.find(token);
+                     if(it!=user_handles.end() && it->second[0]==read<u64>(r[0]) && it->second[1]==read<u64>(r[0]+8)){
+                        handle=it->second;user_handles.erase(it);found=true;}}
+                    if(found)reinterpret_cast<void(*)(const void*)>(fn)(handle.data());break;
                 }
                 case ServiceAdapter::IdArray:{
                     auto* data=pointer(r[0],size_t(r[1])*4,false);

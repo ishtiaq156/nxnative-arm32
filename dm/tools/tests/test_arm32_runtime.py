@@ -1915,6 +1915,55 @@ pop {{r4, pc}}''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0xacf13568', r.stderr)
 
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_account_try_open_preserves_inline_uid_and_session(self):
+        r = self.callback_fixture(['_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE',
+                                   '_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE',
+                                   '_ZN2nn7account9CloseUserERKNS0_10UserHandleE'], '''push {r4, lr}
+sub sp, sp, #48
+movw r4, #0x820
+movt r4, #0x800
+mov r0, #0x77
+str r0, [sp, #20]
+mov r0, sp
+ldr ip, [r4]
+blx ip
+cmp r0, #1
+bne bad
+ldrb r0, [sp]
+cmp r0, #0x88
+bne bad
+ldrb r0, [sp, #15]
+cmp r0, #0x88
+bne bad
+ldr r0, [sp, #20]
+cmp r0, #0x77
+bne bad
+add r0, sp, #24
+mov r1, sp
+ldr ip, [r4, #4]
+blx ip
+ldrb r0, [sp, #39]
+cmp r0, #0x88
+bne bad
+mov r0, sp
+ldr ip, [r4, #8]
+blx ip
+mov r0, sp
+ldr ip, [r4, #8]
+blx ip
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #48
+pop {r4, pc}''')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+        self.assertEqual(r.stderr.count('authored account close passed'), 1)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_filesystem_priority_and_access_log_mask(self):
         r = self.callback_fixture('_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE')
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -36,6 +36,9 @@ static void scalar_service(uint32_t a,uint32_t b){fprintf(stderr,"authored scala
 static void fs_priority(uint32_t p){if(p!=7)throw std::runtime_error("filesystem priority ABI mismatch");fprintf(stderr,"authored filesystem priority passed\n");}
 static uint32_t fs_access_log(uint32_t mask){if(mask!=7)throw std::runtime_error("access log mask ABI mismatch");return 0;}
 static uint32_t fs_uid(const void* uid){auto* p=static_cast<const uint8_t*>(uid);if(p[0]!=0x42 || p[15]!=0x77)throw std::runtime_error("filesystem UID ABI mismatch");return 0x42;}
+static uint32_t account_try(void* out){uint64_t h[3]={0x1122334455667788ull,0x8877665544332211ull,0x5553455200000001ull};memcpy(out,h,sizeof h);return 1;}
+static uint32_t account_get_uid(void* out,const void* handle){memcpy(out,handle,16);return 0;}
+static void account_close(const void* handle){const auto* h=static_cast<const uint64_t*>(handle);if(h[0]!=0x1122334455667788ull || h[1]!=0x8877665544332211ull || h[2]!=0x5553455200000001ull)throw std::runtime_error("account close ABI mismatch");fprintf(stderr,"authored account close passed\n");}
 static uint32_t fs_app_uid(uint64_t app,const void* uid){if(app!=0x123456789abcdef0ull)throw std::runtime_error("filesystem application ID ABI mismatch");return fs_uid(uid);}
 static uint32_t fs_mount_app_uid(const char* name,uint64_t app,const void* uid){if(strcmp(name,"save"))throw std::runtime_error("filesystem mount name ABI mismatch");return fs_app_uid(app,uid);}
 static void float_service(float a,float b){if(a!=0.5f || b!=1.25f)throw std::runtime_error("hard-float service ABI mismatch");fprintf(stderr,"authored float service passed\n");}
@@ -217,6 +220,9 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE"))return reinterpret_cast<void*>(fs_priority);
     if(!strcmp(name,"_ZN2nn2fs6detail18IsEnabledAccessLogEj"))return reinterpret_cast<void*>(fs_access_log);
     if(!strcmp(name,"_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE") || !strcmp(name,"_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_uid);
+    if(!strcmp(name,"_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE"))return reinterpret_cast<void*>(account_try);
+    if(!strcmp(name,"_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE"))return reinterpret_cast<void*>(account_get_uid);
+    if(!strcmp(name,"_ZN2nn7account9CloseUserERKNS0_10UserHandleE"))return reinterpret_cast<void*>(account_close);
     if(!strcmp(name,"_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_app_uid);
     if(!strcmp(name,"_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_mount_app_uid);
     if(!strcmp(name,"_ZN2nn2oe24SetExpectedVolumeBalanceEff"))return reinterpret_cast<void*>(float_service);
