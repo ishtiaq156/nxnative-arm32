@@ -128,6 +128,18 @@ pop {r4, pc}''')
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertIn('SVC 0x123', r.stderr)
 
+    def test_guest_break_reports_result_without_hiding_the_abort(self):
+        self.fixture('mov r0, #0\nadr r1, result\nmov r2, #4\nsvc #0x26\nbx lr\nresult: .word 0x202')
+        r = self.boot()
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Guest Break reason=0x0 Result=0x202', r.stderr)
+
+    def test_guest_break_with_unmapped_result_still_reports_abort(self):
+        self.fixture('mov r0, #0\nmov r1, #4\nmov r2, #4\nsvc #0x26\nbx lr')
+        r = self.boot()
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Guest Break reason=0x0 Result=<unreadable>', r.stderr)
+
     def test_get_info_returns_u64_in_r1_r2(self):
         self.fixture('mov r0, #0\nmov r1, #13\nmov r2, #0\nmov r3, #0\nsvc #0x29\nmov r0, r1\nbx lr')
         r = self.boot()

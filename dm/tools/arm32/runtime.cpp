@@ -1567,13 +1567,20 @@ public:
             }
             case 0x27:{if(r[1]>1<<20)throw std::runtime_error("debug string too long");std::string s;for(u32 i=0;i<r[1];i++)s+=read<char>(r[0]+i);log("[guest] "+s);r[0]=0;return;}
             case 0x26:{
+                // The SDK passes a Result word for fatal aborts. Treat it as
+                // diagnostic data, not a prerequisite for reporting the break.
+                std::string detail;
+                if(r[1] && r[2]>=4){
+                    try{detail=" Result="+hex(read<u32>(r[1]));}
+                    catch(const std::exception&){detail=" Result=<unreadable>";}
+                }
                 unsigned printed=0;
                 for(u32 off=0;off<4096 && printed<48;off+=4){
                     if(!region(r[13]+off,4))break;u32 value=read<u32>(r[13]+off);
                     for(auto& m:modules)if(value>=m.base && u64(value)<u64(m.base)+m.text){
                         log("ARM32 guest stack +"+hex(off)+": "+m.name+"+"+hex(value-m.base));printed++;break;}
                 }
-                throw std::runtime_error("Guest Break reason="+hex(r[0])+" pc="+hex(pc));
+                throw std::runtime_error("Guest Break reason="+hex(r[0])+detail+" pc="+hex(pc));
             }
             default:throw std::runtime_error("ARM32 Horizon service not implemented: SVC "+hex(svc)+" at "+hex(pc));
             }
