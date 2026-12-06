@@ -347,6 +347,18 @@ static int gpu_err_has(NSError *e, NSInteger code, int depth) {
     for (NSError *u in e.underlyingErrors) if (gpu_err_has(u, code, depth + 1)) return 1;
     return 0;
 }
+// A merged Metal 4 commit packs every command buffer's error into NSMultipleUnderlyingErrorsKey, so a commit that hung carries both the guilty hang/fault and trailing InnocentVictim discards (issue #3747).
+// Inspect each node's own localizedDescription and recurse into underlyingErrors: return 1 only when every underlying error is InnocentVictim (and optionally SubmissionsIgnored / AccessRevoked).
+static int gpu_err_only_victim(NSError *e, int include_ignored, int depth) {
+    if (!e || depth > 3) return 0;
+    NSString *d = e.localizedDescription;
+    if ([d containsString:@"InnocentVictim"]) return 1;
+    if (include_ignored && ([d containsString:@"SubmissionsIgnored"] || (e.code == MTL4CommandQueueErrorAccessRevoked && [e.domain isEqualToString:MTL4CommandQueueErrorDomain]))) return 1;
+    NSArray<NSError *> *u = e.underlyingErrors;
+    if (!u.count) return 0;
+    for (NSError *c in u) if (!gpu_err_only_victim(c, include_ignored, depth + 1)) return 0;
+    return 1;
+}
 static void gpu_lost_check(NSError *e, const char *where) {
     if (!e || atomic_load(&g_gpu_lost) || !gpu_err_has(e, MTL4CommandQueueErrorAccessRevoked, 0) || atomic_exchange(&g_gpu_lost, 1)) return;
     gpu_keep_wake();
@@ -4451,7 +4463,7 @@ uint64_t mtl_sub_commit(void) {
         gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
         if (ws_on()) ws_fb(fence, cb.GPUEndTime);
         uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: frame %llu; since the last submission: passes +%llu, first texture uploads +%llu, re-uploads +%llu, serial table changes +%llu; deferred-release queue %lu", (unsigned long long)fence, (unsigned long long)cctx.frame, (unsigned long long)cctx.dpass, (unsigned long long)cctx.dup, (unsigned long long)cctx.dreup, (unsigned long long)cctx.dser, cctx.nd); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
+        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = gpu_err_only_victim(cb.error, 0, 0); if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: frame %llu; since the last submission: passes +%llu, first texture uploads +%llu, re-uploads +%llu, serial table changes +%llu; deferred-release queue %lu", (unsigned long long)fence, (unsigned long long)cctx.frame, (unsigned long long)cctx.dpass, (unsigned long long)cctx.dup, (unsigned long long)cctx.dreup, (unsigned long long)cctx.dser, cctx.nd); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
         char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback(cbs, cb.error, where);
         gpu_lost_check(lost_test ? gpu_lost_test_error() : cb.error, "submission");
         post_complete(fence, c0, c1);
@@ -12067,7 +12079,16 @@ static MTLSamplerAddressMode rect_wrapm(uint8_t w) {   // Metal requires clamp-t
 static inline int treg_is_rect(int tid) {   // Caller holds g_rmu
     return atomic_load_explicit(&g_has_rect_tex, memory_order_relaxed) && tid >= 0 && tid < g_ntreg && g_treg[tid].ok && tex_reg_target(&g_treg[tid]) == NVN_TEXTURE_TARGET_RECTANGLE;
 }
-// Unnormalized-coordinate sampler twin for NVN_TEXTURE_TARGET_RECTANGLE textures/views (GL_TEXTURE_RECTANGLE / TIC normalized_coords=0).
+// Maxwell / D3D11–12 clamps LOD as max(min, min(max, lod)), so lod_min takes precedence when lod_min > lod_max.
+// Metal evaluates min(max(lod, lodMinClamp), lodMaxClamp), where lodMaxClamp wins instead (measured on Apple M4 Pro:
+// lodMinClamp=2.3, lodMaxClamp=0.0 samples mip 0.0). Raising lodMaxClamp to at least lodMinClamp matches Maxwell.
+static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min, float *out_max) {
+    float lo = raw_min > 0.f ? raw_min : 0.f;
+    float hi = raw_max > lo ? raw_max : lo;
+    *out_min = lo;
+    *out_max = hi;
+}
+// Unnormalized-coordinate sampler twin for NVN_TEXTURE_TARGET_RECTANGLE textures/views (GL_TEXTURE_TARGET_RECTANGLE / TIC normalized_coords=0).
 // On NVN the same sampler ID can pair with both 2D (normalized) and RECTANGLE (unnormalized) textures, so this state is created lazily per sid. Caller holds g_rmu.
 static id<MTLSamplerState> samp_rect(int sid, int border, uint64_t *rid_out) {
     if (sid == SAMP_POOL_ZERO) { id<MTLSamplerState> s = samp_pool_zero_u(); *rid_out = g_samp_zero_u_rid; return s; }
@@ -12082,7 +12103,8 @@ static id<MTLSamplerState> samp_rect(int sid, int border, uint64_t *rid_out) {
         d.minFilter = (p.minf == 1 || p.minf == 3 || p.minf == 5) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
         d.mipFilter = MTLSamplerMipFilterNotMipmapped;   // Metal requires NotMipmapped and maxAnisotropy=1 for unnormalized coordinates
         d.sAddressMode = rect_wrapm(p.ws); d.tAddressMode = rect_wrapm(p.wt); d.rAddressMode = rect_wrapm(p.wr);
-        d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
+        float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
+        d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
         d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;
         d.maxAnisotropy = 1;
         if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
@@ -12111,7 +12133,8 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.minFilter = (p.minf == 1 || p.minf == 3 || p.minf == 5) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.mipFilter = p.minf <= 1 ? MTLSamplerMipFilterNotMipmapped : (p.minf == 2 || p.minf == 3) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
-    d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
+    float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
+    d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
     d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
     static int aniso_floor = -1;
     if (aniso_floor < 0) {
@@ -16818,7 +16841,7 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                 } else if (line[0] == 'R') {
                     if (!c1_len || c1_len > sizeof(pso_skey) * 2) continue;
                     memcpy(hex, c1, c1_len); hex[c1_len] = 0;
-                    pso_skey sk; if (pso_skey_parse(hex, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt)) continue;
+                    pso_skey sk; if (pso_skey_parse(hex, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt) || !pso_fz_valid(&sk)) continue;
                     NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk]; if ([seen_k containsObject:kd]) continue;
                     [seen_k addObject:kd];
                     NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
@@ -16904,6 +16927,8 @@ static void warm_task(WarmTask *t) {
             if (!vs || (t->fkey.length && !fs)) { g_warm_done++; continue; }
             id<MTLFunction> fsfn = nil;
             if (sk.fz) {
+                uint32_t cls;
+                if (!pso_fz_valid(&sk) || (sk.fz_desc.kind == 1 && fs && pso_cls_cfmt(sk.k.cfmt, fs, &cls))) { g_warm_skip_fz++; g_warm_done++; continue; }
                 if (sk.fz_desc.kind == 1 && fs) { int fx[32]; for (int i = 0; i < 32; i++) fx[i] = sk.fz_desc.fx[i]; fsfn = bf_fn(fs, fx, sk.fz_desc.fbmask, sk.k.lmap); }
                 if (!fsfn) { g_warm_skip_fz++; g_warm_done++; continue; }
             }
@@ -19643,14 +19668,13 @@ static void cbs_report(const cbs_list *l, const char *where, uint64_t nth) {   /
          l->nz > 0 ? l->z[0] : "", l->nz > 1 ? "; " : "", l->nz > 1 ? l->z[1] : "", l->nz > 2 ? "; " : "", l->nz > 2 ? l->z[2] : "", l->nz > 3 ? "; " : "", l->nz > 3 ? l->z[3] : "", (unsigned long long)g_za_total);
 }
 static void cbs_feedback(cbs_list *l, NSError *err, const char *where) {   // from a command buffer's feedback handler; owns l
-    if (err && l) { NSString *d = err.description;
-        if (![d containsString:@"InnocentVictim"] && ![d containsString:@"SubmissionsIgnored"]) {
-            pthread_mutex_lock(&g_cbs_mu);
-            uint64_t nth = ++g_cbs_failures;
-            cbs_tally_add(l);
-            if (nth <= CBS_REPORTS) cbs_report(l, where, nth);
-            pthread_mutex_unlock(&g_cbs_mu);
-        } }
+    if (err && l && !gpu_err_only_victim(err, 1, 0)) {
+        pthread_mutex_lock(&g_cbs_mu);
+        uint64_t nth = ++g_cbs_failures;
+        cbs_tally_add(l);
+        if (nth <= CBS_REPORTS) cbs_report(l, where, nth);
+        pthread_mutex_unlock(&g_cbs_mu);
+    }
     free(l);
 }
 // A uniform slot bound shorter than its shader reads it at fixed offsets (nvn_rbind.fixw, the translator's count): Maxwell gives 0 for a read past a constant buffer's size, and games
@@ -22209,7 +22233,8 @@ static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4]) {
         else if (!e->ok || e->fails >= 3) return 0;
         else pi = e->pi;
     }
-    if (atest_on() || lop_on() || pi.samples > 1 || S.rast_discard || geo_drawing() || ms_fs_override(fs)) return 0;
+    uint32_t cls;
+    if (atest_on() || lop_on() || pi.samples > 1 || S.rast_discard || geo_drawing() || ms_fs_override(fs) || (!learn && pso_cls_cfmt(pi.cfmt, fs, &cls))) return 0;
     NSUInteger W = pi.tw, H = pi.th;
     int fx[32]; for (int i = 0; i < 32; i++) fx[i] = -1; uint8_t fbmask = 0;
     for (int i = 0; i < fs->rf.nb; i++) { const nvn_rbind *b = &fs->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
@@ -22224,6 +22249,7 @@ static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4]) {
             id<MTLTexture> base = t.parentTexture ? t.parentTexture : t;
             if (t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 || t.sampleCount != 1 || base.parentTexture || (t.parentTexture ? t.parentRelativeLevel : 0) != (NSUInteger)lv
                 || (t.parentTexture ? t.parentRelativeSlice : 0) != (NSUInteger)sl || t.pixelFormat != (MTLPixelFormat)pi.cfmt[k] || b->dtt != MTLTextureType2D
+                || pf_int_kind(t.pixelFormat)   // an integer attachment: the readable-tile version reads every attachment as float, which violates Metal's type contract and crashes MTLCompilerService (pso_fz_valid)
                 || !sw_tile(t)
                 || MAX(base.width >> lv, 1ul) != W || MAX(base.height >> lv, 1ul) != H || (fs->rf.fc_mixed[b->reg >> 6] >> (b->reg & 63) & 1)) break;
             int any = 0, ok = 1;
@@ -22256,8 +22282,9 @@ static int fb_reach(const NvShader *fs, unsigned reg, int sid, int n, int *lo, i
     os_unfair_lock_lock(&g_rmu); int ok = sid < g_nsreg && g_sreg_ok[sid]; samp_par sp = ok ? g_sreg[sid] : (samp_par){0}; os_unfair_lock_unlock(&g_rmu);
     if (!ok) return 0;
     if (sp.minf < 2) { *lo = *hs = *hi = 0; return 1; }   // minf 0, 1: no mip filter
-    float a = fminf(fmaxf(sp.lod_min, 0), 16), b = fminf(fmaxf(sp.lod_max, 0), 16);
-    if (!(a <= b)) return 0;   // an inverted (or NaN) clamp: what the GPU reads is not defined here
+    if (isnan(sp.lod_min) || isnan(sp.lod_max)) return 0;
+    float lod_min, lod_max; samp_lod_clamp(sp.lod_min, sp.lod_max, &lod_min, &lod_max);
+    float a = fminf(lod_min, 16.f), b = fminf(lod_max, 16.f);
     int l = (int)floorf(a), s = (int)ceilf(b), h = sp.minf >= 4 ? (int)floorf(b) + 1 : s;   // minf 4, 5: linear mip filter
     *lo = MIN(l, n - 1); *hs = MIN(s, n - 1); *hi = MIN(MAX(h, s), n - 1);
     return 1;
@@ -27893,13 +27920,7 @@ uint64_t mtl_copy_cut_count(void) { return g_copy_cuts; }
 // the frame arena through the triangle's own argument tables (the draws' g_vt / g_ft are put back after it), so the pipelines depend only on the pass formats, the slot and the
 // mask. Clears the load action expresses keep it. Adapted from MacNativeGames' clear_quad / clear_ds_quad (github.com/ly05010419/MacNativeGames, MIT).
 static int pf_int_kind(MTLPixelFormat f) {   // the fragment output type a colour attachment takes: 0 float (also normalized), 1 uint, 2 int
-    switch (f) {
-        case MTLPixelFormatR8Uint: case MTLPixelFormatR16Uint: case MTLPixelFormatR32Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRG32Uint:
-        case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA32Uint: return 1;
-        case MTLPixelFormatR8Sint: case MTLPixelFormatR16Sint: case MTLPixelFormatR32Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRG32Sint:
-        case MTLPixelFormatRGBA8Sint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA32Sint: return 2;
-        default: return 0;
-    }
+    return pso_color_int_kind((uint32_t)f);
 }
 static id<MTLLibrary> clr_lib(void) {   // clr_vs (the triangle, depth from buffer 0) and clr_fs_<slot>_<float|uint|int> (that colour slot's value from buffer 0): dm/gfx/msl/clear.metal
     static id<MTLLibrary> lib; static int failed;
