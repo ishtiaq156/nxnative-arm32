@@ -21,7 +21,7 @@ typedef struct nq_node {
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 // An empty open job stays at the head of its queue until more nodes arrive.
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted;
-    nq_node *staged_first, *staged_last; int open, waits; } nq_job;
+    nq_node *staged_first, *staged_last; int open, waits, batch_stop; } nq_job;
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->objects.keys); free(j->objects.vals); free(j);
@@ -190,11 +190,110 @@ static void nq_cost_end(nq_cost c) {
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
 }
+// Local experiment only: bounded grouping of closed, draw-only jobs. Never
+// group a prefix across an observed logical receipt or a queue flush.
+enum { NQ_LOCAL_BATCH_MAX = 32 };
+static _Atomic uint64_t nq_local_groups; // diagnostic, also proves tests exercise grouped replay
+static int nq_local_batch_candidate(const nq_job *j) {
+    if(!j || j->open || j->waits || !j->first || j->first!=j->last ||
+       !j->first->closed || j->first->kind!=NQ_COMMANDS || j->first->signal_count) return 0;
+    const nq_node *n=j->first;
+    for(size_t off=0;off+8<=n->length;) {
+        op_hdr h; memcpy(&h,n->bytes+off,8);
+        if(h.size<8 || h.size>n->length-off) return 0;
+        switch(h.op) {
+            case OP_END: return off+h.size==n->length;
+            case OP_BEGIN: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
+            case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM:
+            case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
+            case OP_BIND_UBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_STENCIL:
+            case OP_POLY_OFFSET: case OP_DRAW: case OP_DRAW_IDX: case OP_BARRIER:
+            case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR:
+            case OP_DEPTH_CLAMP: case OP_RAST_DISCARD: case OP_VP_SWIZZLE:
+            case OP_BIND_TEX1: case OP_PRIM_RESTART: case OP_BIND_UBO_SMALL:
+            case OP_BIND_VBUF1: case OP_ALPHA_REF: case OP_PUSH_CONST:
+            case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_DEPTH_BOUNDS: break;
+            default: return 0;
+        }
+        off+=h.size;
+    }
+    return 0;
+}
+static int nq_local_other_ready(nq_queue *q) {
+    for(nq_queue *p=nq_queues;p;p=p->next) if(p!=q && p->first) return 1;
+    return 0;
+}
+// Under nq_mu: grouped replay takes one turn, just like an ordinary node.
+static void nq_rotate(nq_queue *q) {
+    if(!q->next) return;
+    nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next;
+    *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next;
+    tail->next=q; q->next=NULL;
+}
+// nq_mu held; the condition wait releases it so the producer can publish.
+// The first job stays queued until the worker has chosen a complete prefix.
+static unsigned nq_local_collect(nq_queue *q,nq_job *j,nq_job **group,unsigned limit,uint64_t wait_ns) {
+    group[0]=j;
+    if(limit<2 || !nq_local_batch_candidate(j)) return 1;
+    uint64_t deadline=now_ns()+wait_ns; unsigned count=1;
+    for(;;) {
+        nq_job *last=group[count-1];
+        if(count>=limit || last->batch_stop || nq_local_other_ready(q) || nq_test_held) break;
+        unsigned own=1+(last->receipt==q->tail);
+        if(last->receipt->refs!=own) break;
+        if(last->next && !last->next->open) {
+            if(last->next->frame!=j->frame || !nq_local_batch_candidate(last->next)) break;
+            group[count++]=last->next; continue;
+        }
+        uint64_t now=now_ns(); if(now>=deadline) break;
+        uint64_t left=deadline-now; struct timespec ts={left/1000000000ull,left%1000000000ull};
+        pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&ts);
+    }
+    return count;
+}
+static void nq_local_replay(nq_queue *q,nq_job **group,unsigned count,uint64_t *frame,void *rt) {
+    // All job descriptors stay alive until the combined commit has preserved
+    // the final bindings. Each node retains its own uniform snapshot.
+    nvn_rt_tick(rt);
+    dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
+    dm_host_work++; mtl_prepare(); dm_host_work--;
+    gfx_enter(); nq_cost cost=nq_cost_begin();
+    nq_job *first=group[0];
+    if(*frame!=first->frame) { *frame=first->frame; mtl_set_frame(*frame); }
+    mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
+    mtl_sub_begin(); mtl_sub_ready(first->submitted>q->wait_passed?first->submitted:q->wait_passed);
+    for(unsigned i=0;i<count;i++) {
+        nq_node *n=group[i]->first;
+        if(i) mtl_local_sub_boundary();
+        nvn_ft_poll(); mtl_exec_rest(NULL,0);
+        mtl_ubq_set(n->ubq); mtl_b2tq_set(n->b2tq,n->bytes); mtl_exec(n->bytes);
+        mtl_b2tq_set(NULL,NULL); mtl_ubq_set(NULL);
+    }
+    uint64_t fence=mtl_sub_commit();
+    // Drop descriptor pins only after the last physical submission seals.
+    for(unsigned i=0;i<count;i++) {
+        nq_job *j=group[i]; nq_node *n=j->first;
+        if(n->ubq) mtl_ubq_release(n->ubq,fence);
+        if(n->b2tq) mtl_b2tq_release(n->b2tq,fence);
+        pthread_mutex_lock(&nq_mu);
+        nq_buf_give_locked(n->bytes,n->capacity);
+        pthread_mutex_unlock(&nq_mu); free(n);
+        // Keep the receipt for publication after releasing all job resources.
+        nq_receipt *receipt=j->receipt; nq_job_free(j);
+        pthread_mutex_lock(&nq_mu); q->physical=fence; nq_publish(receipt,fence); nq_put(receipt); pthread_mutex_unlock(&nq_mu);
+    }
+    nq_cost_end(cost); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+}
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay"); { void mtl_pc_claim(void); mtl_pc_claim(); }   // its address-to-pool cache needs no thread-local lookup (nvn_mtl.m pc_tab)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
     void *rt=nvn_rt_join("queue replay thread");   // it carries the frame's submissions: it declares the frame's deadline too (hle_nvn.c rt_tick)
     uint64_t frame=UINT64_MAX;
+    unsigned batch_limit=0; uint64_t batch_ns=0;
+    const char *batch=getenv("DM_LOCAL_QUEUE_BATCH");
+    if(batch && !getenv("DM_NVN_CAPTURE")) { int size=atoi(batch); if(size>1) batch_limit=size>NQ_LOCAL_BATCH_MAX?NQ_LOCAL_BATCH_MAX:(unsigned)size; }
+    if(batch_limit) { const char *us=getenv("DM_LOCAL_QUEUE_BATCH_US"); int usec=us?atoi(us):250; batch_ns=usec>0?(uint64_t)(usec>1000?1000:usec)*1000:0; LOG("[local-batch] limit=%u wait=%llu ns",batch_limit,(unsigned long long)batch_ns); }
+    uint64_t grouped=0,groups=0,last_report=0;
     for(;;) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;
         for(;;) {
@@ -241,9 +340,22 @@ static void *nq_worker(void *unused) {
             if(mapped_event_wait) { struct timespec tick={0,1000000}; pthread_cond_timedwait_relative_np(&nq_cv,&nq_mu,&tick); }
             else pthread_cond_wait(&nq_cv,&nq_mu);
         }
+        if(batch_limit) {
+            nq_job *group[NQ_LOCAL_BATCH_MAX]; unsigned count=nq_local_collect(q,j,group,batch_limit,batch_ns);
+            if(count>1) {
+                q->first=group[count-1]->next; if(!q->first) q->last=NULL;
+                nq_rotate(q);
+                atomic_fetch_add_explicit(&nq_local_groups,1,memory_order_relaxed);
+                pthread_mutex_unlock(&nq_mu);
+                nq_local_replay(q,group,count,&frame,rt);
+                grouped+=count; groups++;
+                if(frame>=last_report+60) { LOG("[local-batch] frame %llu grouped=%llu physical=%llu",(unsigned long long)frame,(unsigned long long)grouped,(unsigned long long)groups); last_report=frame; }
+                continue;
+            }
+        }
         j->first=n->next; if(!j->first) j->last=NULL;
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
-        if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
+        nq_rotate(q);
         uint64_t wait_phys=0, wait_copy=0;
         int gl_fence = n->kind == NQ_SYNC && n->wait_kind == NVN_SYNC_GL;
         int wait_gl = gl_fence && !dm_gl_wait_serial(n->wait_fence, 0);
@@ -576,6 +688,7 @@ void nvn_queue_fence(queue_t *q,sync_t *s) {
     // A new queue fence replaces the previous sync state. Storm 4 finalizes
     // the old state before fencing and exporting the same slot to OpenGL.
     s->magic = MAGIC('S', 'Y', 'N', 'C');
+    pthread_cond_broadcast(&nq_cv);
     pthread_mutex_unlock(&nq_mu);
 }
 int nvn_sync_wait(const sync_t *s,uint64_t timeout) {
@@ -598,3 +711,5 @@ void nvn_queue_finish(queue_t *q) { sync_t s={0}; nvn_queue_fence(q,&s); nvn_syn
     if(present || copy) mtl_present_wait_texture(present,copy);   // a snapshot present: its copy has run, not the screen (the display link would pace a game that finishes every frame)
 }
 void nvn_queue_forget(queue_t *q) { nvn_queue_finish(q); pthread_mutex_lock(&nq_mu); nq_queue **p=&nq_queues; while(*p && (*p)->serial!=q->serial) p=&(*p)->next; if(*p) { nq_queue *old=*p; *p=old->next; nq_put(old->tail); free(old); } pthread_mutex_unlock(&nq_mu); }
+
+void nvn_local_queue_flush(queue_t *q) { pthread_mutex_lock(&nq_mu); nq_queue *p=nq_get(q); if(p->last) p->last->batch_stop=1; pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu); }

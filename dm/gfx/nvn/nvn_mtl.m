@@ -9539,6 +9539,21 @@ static void rp_flush_at(const char *fn, int line) {   // fn:line is the caller (
     if (pend && !g_enc && g_cb) rp_begin_ex(1);
     rp_end_at(fn, line);
 }
+// Local batching probe: preserve logical cache epochs and refresh per-job
+// uniform arguments without forcing a physical render-pass boundary.
+void mtl_local_sub_boundary(void) {
+    // Transform feedback can be inherited by a draw-only job. End its
+    // capture encoder at the same logical boundary as a normal submission.
+    if(g_tf_enc) tf_pass_end();
+    if(g_pass_swrite || g_nubd || g_nlc || g_unb || g_ndraw_copy) { lc_land(); rp_flush(); ubd_land(); }
+    treg_finish_submission();
+    g_sub_serial++; g_vis_need=1; g_fb_tiled_bar=0;
+    treg_sparse_notes(); big_retired_chunks_flush();
+    { void nvn_shadow_sync(void); nvn_shadow_sync(); }
+    if(g_pkg_kept) { g_pkg_kept=0; nvn_dirty_touch(); }
+    treg_sampled_pkg_notes(); movie_kept_flush();
+    args_dirty_all();
+}
 static int scissor_full(const tex_t *t, const view_t *v, int has_v) {
     NSUInteger level = has_v && v->set_levels ? v->base_level : 0;
     uint32_t w, h; tex_lsize(t, (unsigned)MIN(level, 32ul), &w, &h, NULL);

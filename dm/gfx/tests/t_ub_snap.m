@@ -60,9 +60,9 @@ static void submit_and_finish(NVNcommandHandle h) {
     require(r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED, "queue work completed");
     P(nvnSyncFinalize)(&s);
 }
-static NVNcommandHandle record_draw_ubo(unsigned ubo_off, uint64_t ubo_size, int compact_pair, unsigned out_off) {
+static NVNcommandHandle record_draw_ubo_target(const NVNtexture *dst, unsigned ubo_off, uint64_t ubo_size, int compact_pair, unsigned out_off) {
     P(nvnCommandBufferBeginRecording)(&cmd);
-    const NVNtexture *colors[] = {&target};
+    const NVNtexture *colors[] = {dst};
     const float vp[] = {0, 0, W, H}, black[] = {0, 0, 0, 1};
     P(nvnCommandBufferSetRenderTargets)(&cmd, 1, colors, NULL, NULL, NULL);
     P(nvnCommandBufferSetViewports)(&cmd, 0, 1, vp);
@@ -79,8 +79,12 @@ static NVNcommandHandle record_draw_ubo(unsigned ubo_off, uint64_t ubo_size, int
         P(nvnCommandBufferBindUniformBuffer)(&cmd, NVN_SHADER_STAGE_FRAGMENT, 0, (NVNbufferAddress)(uintptr_t)(memory + ubo_off), ubo_size);
     }
     P(nvnCommandBufferDrawArrays)(&cmd, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
-    P(nvnCommandBufferCopyTextureToBuffer)(&cmd, &target, NULL, &region, output_addr + out_off, 0);
+    if(out_off != UINT32_MAX)
+        P(nvnCommandBufferCopyTextureToBuffer)(&cmd, dst, NULL, &region, output_addr + out_off, 0);
     return P(nvnCommandBufferEndRecording)(&cmd);
+}
+static NVNcommandHandle record_draw_ubo(unsigned ubo_off, uint64_t ubo_size, int compact_pair, unsigned out_off) {
+    return record_draw_ubo_target(&target, ubo_off, ubo_size, compact_pair, out_off);
 }
 
 int main(void) { @autoreleasepool {
@@ -157,6 +161,39 @@ int main(void) { @autoreleasepool {
             CHECK(pixels(0, 0, 255, 0), compact ? "mode <2: compact OPC_UBO reads overwritten green before encode" : "mode <2: OP_BIND_UBO_SMALL reads overwritten green before encode");
             if (mode == 1) CHECK(g_ubs_made > made0 && g_ubs_sub == sub0, "mode 1: uses encode-time arena snapshot");
         }
+    }
+
+    // A real grouped submission must keep two independent submit-time
+    // snapshots of the same guest address, even when both jobs bind it.
+    const char *batch=getenv("DM_LOCAL_QUEUE_BATCH");
+    if(mode==2 && batch && atoi(batch)>1 && !getenv("DM_NVN_CAPTURE")) {
+        NVNtexture second={0};
+        P(nvnTextureBuilderSetStorage)(&tb, &pool, TEX_A+0x10000);
+        require(P(nvnTextureInitialize)(&second, &tb), "second grouped uniform render target initialized");
+        NVNcommandHandle h1=record_draw_ubo_target(&target, UBO_A, 256, 0, UINT32_MAX);
+        NVNcommandHandle h2=record_draw_ubo_target(&second, UBO_A, 256, 0, UINT32_MAX);
+        P(nvnCommandBufferBeginRecording)(&cmd);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cmd, &target, NULL, &region, output_addr, 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cmd, &second, NULL, &region, output_addr+BYTES, 0);
+        NVNcommandHandle readback=P(nvnCommandBufferEndRecording)(&cmd);
+        uint64_t groups=atomic_load(&nq_local_groups);
+        nvn_queue_test_hold(1);
+        set_color(UBO_A, 1, 0, 0, 1);
+        P(nvnQueueSubmitCommands)(&queue, 1, &h1);
+        set_color(UBO_A, 0, 1, 0, 1);
+        P(nvnQueueSubmitCommands)(&queue, 1, &h2);
+        set_color(UBO_A, 0, 0, 1, 1);
+        NVNsync s; P(nvnSyncInitialize)(&s, &device);
+        P(nvnQueueSubmitCommands)(&queue, 1, &readback);
+        P(nvnQueueFenceSync)(&queue, &s, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        nvn_queue_test_hold(0);
+        NVNsyncWaitResult r=P(nvnSyncWait)(&s, 5000000000ull);
+        require(r==NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r==NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED, "grouped uniform readback completed");
+        P(nvnSyncFinalize)(&s);
+        CHECK(atomic_load(&nq_local_groups)>groups, "uniform draw jobs actually grouped");
+        CHECK(pixels(0,255,0,0), "first grouped draw retains its red submit-time snapshot");
+        CHECK(pixels(BYTES,0,255,0), "second grouped draw retains its green submit-time snapshot");
+        P(nvnTextureFinalize)(&second);
     }
 
     // 2. In-flight GPU write (CopyBufferToBuffer in Submit 1) must invalidate Submit 2's stale submit-time copy.

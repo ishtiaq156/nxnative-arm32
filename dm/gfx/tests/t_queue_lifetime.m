@@ -82,7 +82,7 @@ static NVNcommandHandle record(NVNtexture *texture, NVNprogram *program, int wai
     P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
     if (program) P(nvnCommandBufferBindProgram)(&command, program, 3);
     if (draw) P(nvnCommandBufferDrawArrays)(&command, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
-    P(nvnCommandBufferCopyTextureToBuffer)(&command, texture, NULL, &region, output + offset, 0);
+    if (offset != UINT32_MAX) P(nvnCommandBufferCopyTextureToBuffer)(&command, texture, NULL, &region, output + offset, 0);
     return P(nvnCommandBufferEndRecording)(&command);
 }
 int main(void) { @autoreleasepool {
@@ -112,6 +112,48 @@ int main(void) { @autoreleasepool {
     NVNprogram reused, stable_red, stable_green; init_program(&reused, red); init_program(&stable_red, red); init_program(&stable_green, green);
     NVNsync sync;
     submit(0, record(&target, &reused, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 255, 0, 0), "original program draws red before reuse");
+
+    const char *batch=getenv("DM_LOCAL_QUEUE_BATCH");
+    if (batch && atoi(batch)>1 && !getenv("DM_NVN_CAPTURE")) {
+        puts("CASE bounded draw-only grouping preserves independent targets and receipt boundaries");
+        NVNcommandHandle ha=record(&target,&stable_red,0,1,UINT32_MAX);
+        NVNcommandHandle hb=record(&replacement,&stable_green,0,1,UINT32_MAX);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command,&target,NULL,&region,output,0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command,&replacement,NULL,&region,output+BYTES,0);
+        NVNcommandHandle readback=P(nvnCommandBufferEndRecording)(&command);
+        uint64_t before=atomic_load_explicit(&nq_local_groups,memory_order_relaxed);
+        nvn_queue_test_hold(1);
+        P(nvnQueueSubmitCommands)(&queues[0],1,&ha);
+        P(nvnQueueSubmitCommands)(&queues[0],1,&hb);
+        submit(0,readback,&sync);
+        nvn_queue_test_hold(0); finish(&sync);
+        CHECK(atomic_load_explicit(&nq_local_groups,memory_order_relaxed)==before+1,"two draw-only jobs actually grouped");
+        CHECK(pixels(0,255,0,0)&&pixels(BYTES,0,255,0),"grouped draws preserve both targets");
+
+        NVNsync first;
+        before=atomic_load_explicit(&nq_local_groups,memory_order_relaxed);
+        nvn_queue_test_hold(1);
+        submit(0,ha,&first);
+        submit(0,hb,&sync);
+        nvn_queue_test_hold(0);
+        require(landed(&first,5000000000ull)&&landed(&sync,5000000000ull),"both separately fenced jobs complete");
+        uint64_t f1=0,f2=0;
+        pthread_mutex_lock(&nq_mu);
+        int ok=nq_sync_encoded((sync_t*)&first,&f1)&&nq_sync_encoded((sync_t*)&sync,&f2);
+        pthread_mutex_unlock(&nq_mu);
+        CHECK(ok&&f1<f2,"observed receipts keep separate physical completion points");
+        CHECK(atomic_load_explicit(&nq_local_groups,memory_order_relaxed)==before,"never groups across a fenced receipt");
+        P(nvnSyncFinalize)(&first); P(nvnSyncFinalize)(&sync);
+
+        before=atomic_load_explicit(&nq_local_groups,memory_order_relaxed);
+        nvn_queue_test_hold(1);
+        P(nvnQueueSubmitCommands)(&queues[0],1,&ha);
+        P(nvnQueueFlush)(&queues[0]);
+        submit(0,hb,&sync);
+        nvn_queue_test_hold(0); finish(&sync);
+        CHECK(atomic_load_explicit(&nq_local_groups,memory_order_relaxed)==before,"explicit QueueFlush keeps separate jobs");
+    }
 
     puts("CASE submitted program object reused behind an event");
     park(); memset(memory + OUTPUT, 0x5a, BYTES);
