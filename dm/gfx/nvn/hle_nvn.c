@@ -1436,10 +1436,20 @@ static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_
     }
     return p;
 }
+static inline int cmd_alloc_fast_ok(const cmd_t *o, uint32_t size) {
+    const uint8_t *p=o->cur;
+    return o->recording == 1 && p && p < o->end && (size_t)(o->end - p) >= size && o->chunk && o->own_back && !o->ctl_q[1] && !cs_on() && (uint64_t)(p - o->chunk) + size <= CTL_CHUNK_MAX;
+}
+// A foreign CPU may record a known single-record command inside its execution
+// slice only if the allocator's fast path has room for its largest encoding.
+// The same predicate is used by cmd_alloc; no guest memory callback can run.
+int nvn_arm32_record_inline(const void *c) {
+    return c && cmd_alloc_fast_ok((const cmd_t *)c, 256);
+}
 static inline __attribute__((always_inline)) uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
     size = (size + 7) & ~7u;
     uint8_t *p = o->cur;
-    if (__builtin_expect(o->recording == 1 && p && p < o->end && (size_t)(o->end - p) >= size && o->chunk && o->own_back && !o->ctl_q[1] && !cs_on() && (uint64_t)(p - o->chunk) + size <= CTL_CHUNK_MAX, 1)) {
+    if (__builtin_expect(cmd_alloc_fast_ok(o, size), 1)) {
         o->cur = p + size;
         o->used += size;
         return p;

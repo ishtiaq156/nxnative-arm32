@@ -1351,6 +1351,80 @@ address_name: .asciz "nvnBufferGetAddress"
                 self.assertIn('returned r0=0x2a', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_inline_nvn_record_guard_preserves_guest_callback_fallback(self):
+        r = self.callback_fixture('nvnBootstrapLoader', """push {r4-r8,lr}
+sub sp, sp, #48
+movw r4, #0x1020
+movt r4, #0x800
+ldr r4, [r4]
+adr r0, init_name
+blx r4
+mov r5, r0
+adr r0, bind_name
+blx r4
+mov r6, r0
+add r7, sp, #16
+mov r0, r7
+mov r1, #0
+blx r5
+adr r0, cb_name
+blx r4
+mov r5, r0
+mov r0, r7
+adr r1, callback
+blx r5
+adr r0, data_name
+blx r4
+mov r5, r0
+mov r0, r7
+add r8, sp, #12
+mov r1, #0
+str r1, [r8]
+mov r1, r8
+blx r5
+movw r0, #0xdef0
+movt r0, #0x9abc
+str r0, [sp]
+movw r0, #0x5678
+movt r0, #0x1234
+str r0, [sp, #4]
+mov r0, r7
+mov r1, #1
+mov r2, #3
+blx r6
+ldr r0, [r8]
+cmp r0, #0
+bne bad
+mov r0, r7
+mov r1, #1
+mov r2, #3
+blx r6
+ldr r0, [r8]
+cmp r0, #64
+bne bad
+mov r0, #42
+b done
+bad: mov r0, #0
+done:
+add sp, sp, #48
+pop {r4-r8,pc}
+init_name: .asciz "nvnCommandBufferInitialize"
+bind_name: .asciz "nvnCommandBufferBindTexture"
+cb_name: .asciz "nvnCommandBufferSetMemoryCallback"
+data_name: .asciz "nvnCommandBufferSetMemoryCallbackData"
+.align 2
+.org 0x2c0
+callback:
+str r2, [r3]
+bx lr
+""", env=dict(os.environ, DM_ARM32_INLINE_RECORD='1', DM_ARM32_CORE_EXECUTOR='1',
+                 DM_ARM32_DIRECT_MEMORY='1', ARM32_TEST_INLINE_RECORD='1'), extended=True, extra_seeds=(0x300,))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored record 1 complete', r.stderr)
+        self.assertIn('authored record 2 complete', r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_null_texture_query_fails_before_native_host(self):
         r = self.callback_fixture('nvnBootstrapLoader', '''push {r4, lr}
 adr r0, function_name

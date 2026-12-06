@@ -313,7 +313,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     std::unordered_map<std::string_view,u32> original_exports;
     std::array<void*,std::size(ServiceBindings)> service_functions{};
     std::array<bool,std::size(ServiceBindings)> service_active{};
-    struct NvnFunction{std::string name;void* pointer;bool printed=false;u64 tag=0;bool inline_state=false;unsigned cpu_map=0;u32 index=0;};std::deque<NvnFunction> nvn_functions;
+    struct NvnFunction{std::string name;void* pointer;bool printed=false;u64 tag=0;bool inline_state=false;unsigned cpu_map=0;u32 index=0;bool inline_record=false;};std::deque<NvnFunction> nvn_functions;
     // Trampolines are immutable after publication; a stable deque address
     // avoids taking the shared object lock merely to dispatch a known call.
     std::array<std::atomic<NvnFunction*>,8192> nvn_entries{};
@@ -335,6 +335,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     const bool profile_buffer_map=getenv("DM_ARM32_BUFFER_MAP_PROFILE")!=nullptr;
     const bool cached_cpu_maps=getenv("DM_ARM32_CACHED_CPU_MAPS") && strcmp(getenv("DM_ARM32_CACHED_CPU_MAPS"),"0");
     const bool inline_nvn=!getenv("DM_ARM32_INLINE_NVN") || strcmp(getenv("DM_ARM32_INLINE_NVN"),"0");
+    const bool inline_record=getenv("DM_ARM32_INLINE_RECORD") && strcmp(getenv("DM_ARM32_INLINE_RECORD"),"0");
     std::array<bool,std::size(ServiceBindings)> service_printed{};std::set<u32> svc_printed;
     struct NvnObject{std::string kind;std::vector<uint64_t> memory;};std::unordered_map<u32,NvnObject> nvn_objects;
     std::unordered_map<const void*,u32> nvn_object_addresses;
@@ -549,7 +550,9 @@ public:
         throw std::runtime_error(std::string("original ARM32 export missing: ")+name);
     }
     static void command_memory_callback(NVNcommandBuffer* buffer,NVNcommandBufferMemoryEvent event,size_t size,void* user){
-        auto& runtime=*static_cast<Runtime*>(user);u32 guest=runtime.nvn_guest_object(buffer);
+        auto& runtime=*static_cast<Runtime*>(user);
+        if(runtime.thread().executing)throw std::runtime_error("ARM32 inline command unexpectedly invoked guest allocation callback");
+        u32 guest=runtime.nvn_guest_object(buffer);
         CommandCallback callback;{std::lock_guard<std::recursive_mutex> lock(runtime.object_mutex);callback=runtime.command_callbacks.at(guest);}
         if(size>UINT32_MAX)throw std::runtime_error("ARM32 command callback size exceeds ABI");
         runtime.guest_call_at(callback.function,{guest,u32(event),u32(size),callback.data});
@@ -867,6 +870,21 @@ public:
             if(name==query)return true;
         return false;
     }
+    static bool nvn_single_record(std::string_view name){
+        // Each listed native implementation emits at most one record, at
+        // most 256 bytes (including header/alignment). No other path invokes
+        // a callback. Variable-count recording and EndRecording stay deferred.
+        for(auto n:{"nvnCommandBufferBindBlendState","nvnCommandBufferBindColorState",
+            "nvnCommandBufferBindChannelMaskState","nvnCommandBufferBindMultisampleState",
+            "nvnCommandBufferBindPolygonState","nvnCommandBufferBindDepthStencilState",
+            "nvnCommandBufferBindVertexAttribState","nvnCommandBufferBindVertexStreamState",
+            "nvnCommandBufferBindVertexBuffer","nvnCommandBufferBindUniformBuffer",
+            "nvnCommandBufferBindTexture","nvnCommandBufferSetBlendColor",
+            "nvnCommandBufferSetPolygonOffsetClamp","nvnCommandBufferDrawElementsInstanced",
+            "nvnCommandBufferDrawArrays","nvnCommandBufferDrawArraysInstanced"})
+            if(name==n)return true;
+        return false;
+    }
     u32 nvn_function(const std::string& name,void* function){
         std::lock_guard<GuestMemoryMutex> memory_lock(memory_mutex);std::lock_guard<std::recursive_mutex> lock(object_mutex);
         if(!function)return 0;
@@ -875,7 +893,7 @@ public:
         u32 index=nvn_functions.size();unsigned cpu_map=name=="nvnMemoryPoolMap"?1:name=="nvnBufferMap"?2:0;
         // BufferMap/MemoryPoolMap return existing CPU-accessible backing; neither
         // maps guest memory, synchronizes the GPU, or invokes guest callbacks.
-        nvn_functions.push_back({name,function,false,nvn_tag(name),nvn_inline_state(name)||(inline_buffer_map && cpu_map),cpu_map,index});
+        nvn_functions.push_back({name,function,false,nvn_tag(name),nvn_inline_state(name)||(inline_buffer_map && cpu_map),cpu_map,index,nvn_single_record(name)});
         if(cpu_map && profile_buffer_map)log("ARM32 CPU map name="+name+" trampoline="+hex(NvnCallBase+8*index)+" inline="+std::to_string(inline_buffer_map));
         u32 code[]={0xeffe0000u+index,0xe12fff1e};
         memcpy(regions.at(NvnCallBase)->data+8*index,code,8);
@@ -1439,6 +1457,12 @@ public:
                     }
                 }
                 if(inline_nvn && entry->inline_state){invoke_nvn(i);return;}
+                if(inline_nvn && inline_record && entry->inline_record && host.nvn_record_inline){
+                    try{
+                        auto* cb=nvn_typed<NVNcommandBuffer>(r[0],"command buffer");
+                        if(host.nvn_record_inline(cb)){invoke_nvn(i);return;}
+                    }catch(const std::exception& e){fail(e.what());return;}
+                }
                 pending_service=i;pending_nvn=true;event=Event::HostService;halt();return;
             }
         }

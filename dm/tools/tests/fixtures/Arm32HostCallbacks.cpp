@@ -252,7 +252,29 @@ static uint64_t buffer_address(const void* buffer){
     if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored buffer address ABI mismatch");
     return 0x123456789abcdef0ull;
 }
+static unsigned record_checks,record_calls;
+static void (*authored_record_cb)(void*,int,size_t,void*);
+static void* authored_record_data;
+static int record_inline(const void* cb){
+    if(!cb)throw std::runtime_error("record guard got no command buffer");
+    return ++record_checks==1;
+}
+static void record_callback_set(void*,void (*cb)(void*,int,size_t,void*)){authored_record_cb=cb;}
+static void record_callback_data(void*,void* data){authored_record_data=data;}
+static void record_texture(void* cb,int stage,int slot,uint64_t handle){
+    if(!cb || stage!=1 || slot!=3 || handle!=0x123456789abcdef0ull)
+        throw std::runtime_error("authored record ABI mismatch");
+    unsigned n=++record_calls;
+    if(n==2){
+        if(!authored_record_cb || !authored_record_data)throw std::runtime_error("record callback not installed");
+        authored_record_cb(cb,1,64,authored_record_data);
+    }
+    fprintf(stderr,"authored record %u complete\n",n);
+}
 static void* nvn_bootstrap(const char* name){
+    if(!strcmp(name,"nvnCommandBufferBindTexture"))return reinterpret_cast<void*>(record_texture);
+    if(!strcmp(name,"nvnCommandBufferSetMemoryCallback"))return reinterpret_cast<void*>(record_callback_set);
+    if(!strcmp(name,"nvnCommandBufferSetMemoryCallbackData"))return reinterpret_cast<void*>(record_callback_data);
     if(!strcmp(name,"nvnCommandBufferInitialize"))return reinterpret_cast<void*>(shader_program_init);
     if(!strcmp(name,"nvnCommandBufferCopyBufferToTexture"))return reinterpret_cast<void*>(copy_b2t);
     if(!strcmp(name,"nvnCommandBufferCopyTextureToBuffer"))return reinterpret_cast<void*>(copy_t2b);
@@ -379,6 +401,7 @@ static void* resolve(const char* name){
 }
 int main(int argc,char** argv){if(argc!=2)return 2;native_service_identity=true;dm_arm32_host host={clock_ns,log,progress,run,finish,resolve};
     if(getenv("ARM32_TEST_MOVIE"))host.movie_backend=movie_backend;
+    if(getenv("ARM32_TEST_INLINE_RECORD"))host.nvn_record_inline=record_inline;
     if(getenv("ARM32_TEST_THREADS")){host.init_thread=init_thread;host.thread_svc=thread_service;host.thread_backend=set_worker;}
     const char* mode=getenv("ARM32_TEST_BUFFER_MAP");
     if(mode && !strcmp(mode,"guarded")){
