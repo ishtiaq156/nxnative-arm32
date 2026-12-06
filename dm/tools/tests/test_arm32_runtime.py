@@ -1832,6 +1832,14 @@ broken: udf #0''')
             struct.pack_into('<I', image, 0x900+32+16*5+4, 0x1080)
             struct.pack_into('<I', image, 0x900+32+16*6+4, 0x380)
             struct.pack_into('<III', image, 0x380, 0xe3a01042, 0xe5801000, 0xe12fff1e)
+            # Original callbacks must retain first-defined lookup, including
+            # a local definition before a later global definition. The latter
+            # points at the trap, so confusing it with the global lookup fails.
+            event_symbol = 0x900+32+16*6
+            image[event_symbol+12] = 0x02
+            name_offset, = struct.unpack_from('<I', image, event_symbol)
+            struct.pack_into('<IIIBBH', image, 0x900+32+16*len(names), name_offset, 0x3f0, 4, 0x12, 0, 1)
+            struct.pack_into('<I', image, 0xb04, 3+len(names))
             struct.pack_into('<I', image, 0x900+32+16*8+4, 0x390)
             struct.pack_into('<III', image, 0x390, 0xe5801000, 0xe5802004, 0xe12fff1e)
             struct.pack_into('<I', image, 0x900+32+16*9+4, 0x3a0)

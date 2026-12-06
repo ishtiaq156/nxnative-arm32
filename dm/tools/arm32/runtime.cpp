@@ -304,6 +304,9 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     std::map<u32,std::array<u64,3>> user_handles;
     std::vector<Module> modules;
     std::unordered_map<std::string,u32> globals;
+    // The module symbols are immutable once sorted and loaded. Keep their
+    // original addresses separately from globals, which HLE may redirect.
+    std::unordered_map<std::string_view,u32> original_exports;
     std::array<void*,std::size(ServiceBindings)> service_functions{};
     std::array<bool,std::size(ServiceBindings)> service_active{};
     struct NvnFunction{std::string name;void* pointer;bool printed=false;u64 tag=0;bool inline_state=false;unsigned cpu_map=0;u32 index=0;};std::deque<NvnFunction> nvn_functions;
@@ -535,7 +538,7 @@ public:
         return guest_call_at(target,args);
     }
     u32 original_export(const char* name){
-        for(auto& m:modules)for(auto& s:m.symbols)if(s.section && s.name==name)return m.base+s.value;
+        auto it=original_exports.find(name);if(it!=original_exports.end())return it->second;
         throw std::runtime_error(std::string("original ARM32 export missing: ")+name);
     }
     static void command_memory_callback(NVNcommandBuffer* buffer,NVNcommandBufferMemoryEvent event,size_t size,void* user){
@@ -673,6 +676,11 @@ public:
             return ra==1 && a.name<b.name;
         });
         std::set<std::string> strong;
+        // Match the original linear lookup exactly: first defined symbol in
+        // module order, including local/weak definitions. Build before any
+        // guest thread runs, and never mutate the index afterwards.
+        for(auto& m:modules)for(auto& symbol:m.symbols)if(symbol.section)
+            original_exports.try_emplace(symbol.name,m.base+symbol.value);
         for(auto& m:modules)for(auto& symbol:m.symbols)if(symbol.section && (symbol.info>>4)!=0){
             if((symbol.info>>4)==2){globals.emplace(symbol.name,m.base+symbol.value);}
             else if(strong.insert(symbol.name).second)globals[symbol.name]=m.base+symbol.value;
