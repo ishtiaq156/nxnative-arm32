@@ -57,6 +57,28 @@ static uint32_t system_data_mount(const char* name,uint64_t id,unsigned char* ca
 static uint64_t language_service(){return 0x53552d6e65ull;}
 static uint64_t language_make(uint32_t language){return 0x1122334400000000ull|language;}
 static uint32_t time_posix(void* out){uint64_t t=0x123456789abcdef0ull;memcpy(out,&t,8);return 0;}
+struct AudioOutTestDesc{void* next;void* ptr;uint64_t cap,size,offset;};
+static void* audio_out_key=nullptr;
+static AudioOutTestDesc* audio_out_pending=nullptr;
+static uint32_t audio_out_open(void* g,const void* param){
+    if(audio_out_key || static_cast<const uint32_t*>(param)[0]!=48000)throw std::runtime_error("AudioOut open ABI mismatch");
+    uint32_t info[4]={48000,2,2,1};memcpy(g,info,16);audio_out_key=g;return 0;
+}
+static const char* audio_out_name(const void* g){if(g!=audio_out_key)throw std::runtime_error("AudioOut name key");return "DeviceOut";}
+static uint32_t audio_out_start(void* g){if(g!=audio_out_key)throw std::runtime_error("AudioOut start key");return 0;}
+static void audio_out_stop(void* g){if(g!=audio_out_key)throw std::runtime_error("AudioOut stop key");}
+static unsigned audio_out_append(void* g,AudioOutTestDesc* b){
+    if(g!=audio_out_key || b->next || b->size!=4 || b->cap!=4 || b->offset || memcmp(b->ptr,"ABCD",4))throw std::runtime_error("AudioOut descriptor ABI mismatch");
+    if(audio_out_pending)return 0;audio_out_pending=b;return 1;
+}
+static AudioOutTestDesc* audio_out_release(void* g){
+    if(g!=audio_out_key)throw std::runtime_error("AudioOut release key");
+    auto* b=audio_out_pending;
+    if(b && memcmp(b->ptr,"ABCD",4))throw std::runtime_error("AudioOut PCM lifetime mismatch");
+    audio_out_pending=nullptr;return b;
+}
+static uint64_t audio_out_played(const void* g){if(g!=audio_out_key)throw std::runtime_error("AudioOut played key");return 0x123456789abcdef0ull;}
+static void audio_out_close(void* g){if(g!=audio_out_key || audio_out_pending)throw std::runtime_error("AudioOut close key/queue mismatch");audio_out_key=nullptr;static_cast<uint32_t*>(g)[3]=1;fprintf(stderr,"authored AudioOut lifecycle passed\n");}
 static uint32_t audio_device_event(void* event){static_cast<uint8_t*>(event)[0x3f]=0x42;return 0x499;}
 static void audio_device_name(void* name){memset(name,0,0x100);static_cast<uint8_t*>(name)[0xff]=0x42;}
 static int audio_device_names(void* names,int count){if(count==0 && !names)return 0;if(count!=2 || !names)throw std::runtime_error("audio device count ABI mismatch");audio_device_name(names);return 1;}
@@ -233,6 +255,14 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
     if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
     if(!strcmp(name,"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_posix);
+    if(!strcmp(name,"_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE"))return reinterpret_cast<void*>(audio_out_open);
+    if(!strcmp(name,"_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_name);
+    if(!strcmp(name,"_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_start);
+    if(!strcmp(name,"_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_stop);
+    if(!strcmp(name,"_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE"))return reinterpret_cast<void*>(audio_out_append);
+    if(!strcmp(name,"_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_release);
+    if(!strcmp(name,"_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_played);
+    if(!strcmp(name,"_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE"))return reinterpret_cast<void*>(audio_out_close);
     if(!strcmp(name,"_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE") || !strcmp(name,"_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE"))return reinterpret_cast<void*>(audio_device_event);
     if(!strcmp(name,"_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi") || !strcmp(name,"_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi"))return reinterpret_cast<void*>(audio_device_names);
     if(!strcmp(name,"_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE") || !strcmp(name,"_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE"))return reinterpret_cast<void*>(audio_device_name);

@@ -71,7 +71,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -190,6 +190,26 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE",false,ServiceAdapter::AudioDeviceName},
     {"_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE",false,ServiceAdapter::AudioDeviceName},
     {"_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv",true},
+    {"_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventEPKcRKNS0_17AudioOutParameterE",true,ServiceAdapter::AudioOutOpen},
+    {"_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPKcRKNS0_17AudioOutParameterE",true,ServiceAdapter::AudioOutOpen},
+    {"_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE",true,ServiceAdapter::AudioOutOpen},
+    {"_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE",true,ServiceAdapter::AudioOutOpen},
+    {"_ZN2nn5audio13ListAudioOutsEPNS0_12AudioOutInfoEi",true,ServiceAdapter::AudioOutList},
+    {"_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE",true,ServiceAdapter::AudioOutAppend},
+    {"_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE",true,ServiceAdapter::AudioOutRelease},
+    {"_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE",false,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE",false,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf",false,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
+    {"_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE",true,ServiceAdapter::AudioOutOp},
     {"_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE",false,ServiceAdapter::AudioClose},
     {"_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv",true,ServiceAdapter::AudioExecute},
     {"_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb",false,ServiceAdapter::Int1},
@@ -894,6 +914,7 @@ public:
     // Native callbacks run with the translation core stopped, so a later host
     // allocator callback can enter guest code without recursively calling Jit::Run.
     #include "audio_adapters.inc"
+    #include "audio_out_adapters.inc"
     bool memory_service(size_t i){
         auto& r=regs();auto kind=ServiceBindings[i].adapter;
         // AEABI set orders its length before its fill byte; C memset orders
@@ -950,6 +971,10 @@ public:
                 case ServiceAdapter::MiiIndex:r[0]=reinterpret_cast<u32(*)(void*,void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],4,true),pointer(r[2],88,false));break;
 
                 case ServiceAdapter::Float2:reinterpret_cast<void(*)(float,float)>(fn)(float_arg(0),float_arg(1));break;
+                case ServiceAdapter::AudioOutOpen:case ServiceAdapter::AudioOutList:
+                case ServiceAdapter::AudioOutOp:case ServiceAdapter::AudioOutAppend:
+                case ServiceAdapter::AudioOutRelease:
+                    audio_out_service(binding,fn,r);break;
                 case ServiceAdapter::AudioClose:audio_close(r[0],r[1]);break;
                 case ServiceAdapter::AudioExecute:r[0]=audio_execute(r[0]);break;
                 case ServiceAdapter::VibrationBatch:{

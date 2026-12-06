@@ -1750,6 +1750,124 @@ broken: udf #0''')
         self.assertEqual(r.stderr.count('linked '), 3, r.stderr)
         self.assertIn('virtual CPU=1', r.stderr)
 
+    def test_audio_out_descriptor_lifecycle(self):
+        names = ['_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE', '_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE', '_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE', '_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE', '_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE', '_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE', '_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE', '_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE']
+        r = self.callback_fixture(names, '''push {r4-r8,lr}
+sub sp, sp, #0x200
+movw r4, #0x1020
+movt r4, #0x800
+mov r5, sp
+add r6, sp, #0x160
+add r7, sp, #0x120
+movw r0, #48000
+str r0, [r7]
+mov r0, #2
+str r0, [r7, #4]
+mov r0, #0x77
+str r0, [r5, #0x110]
+mov r0, r5
+mov r1, r7
+ldr ip, [r4]
+blx ip
+cmp r0, #0
+bne bad
+ldr r0, [r5]
+movw r1, #48000
+cmp r0, r1
+bne bad
+ldr r0, [r5, #0x110]
+cmp r0, #0x77
+bne bad
+mov r0, r5
+ldr ip, [r4, #4]
+blx ip
+add r1, r5, #16
+cmp r0, r1
+bne bad
+ldrb r0, [r0]
+cmp r0, #68
+bne bad
+mov r0, r5
+ldr ip, [r4, #8]
+blx ip
+cmp r0, #0
+bne bad
+ldr r0, [r5, #12]
+cmp r0, #0
+bne bad
+mov r0, #0
+str r0, [r6]
+str r0, [r6, #4]
+str r0, [r6, #12]
+str r0, [r6, #20]
+str r0, [r6, #28]
+str r0, [r6, #36]
+add r8, sp, #0x190
+str r8, [r6, #8]
+movw r0, #0x4241
+movt r0, #0x4443
+str r0, [r8, #4]
+mov r0, #8
+str r0, [r6, #16]
+mov r0, #4
+str r0, [r6, #24]
+str r0, [r6, #32]
+mov r0, r5
+mov r1, r6
+ldr ip, [r4, #16]
+blx ip
+cmp r0, #1
+bne bad
+mov r0, #0
+str r0, [r8, #4]
+mov r0, r5
+mov r1, r6
+ldr ip, [r4, #16]
+blx ip
+cmp r0, #0
+bne bad
+mov r0, r5
+ldr ip, [r4, #20]
+blx ip
+cmp r0, r6
+bne bad
+mov r0, r5
+ldr ip, [r4, #20]
+blx ip
+cmp r0, #0
+bne bad
+mov r0, r5
+ldr ip, [r4, #24]
+blx ip
+movw r2, #0xdef0
+movt r2, #0x9abc
+cmp r0, r2
+bne bad
+movw r2, #0x5678
+movt r2, #0x1234
+cmp r1, r2
+bne bad
+mov r0, r5
+ldr ip, [r4, #12]
+blx ip
+ldr r0, [r5, #12]
+cmp r0, #1
+bne bad
+mov r0, r5
+ldr ip, [r4, #28]
+blx ip
+mov r0, #42
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #0x200
+pop {r4-r8,pc}''', extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored AudioOut lifecycle passed', r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_audio_device_notifications_and_name_layouts(self):
         for name, size, is_list, result in (
                 ('_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE', 0x40, False, 0x499),
