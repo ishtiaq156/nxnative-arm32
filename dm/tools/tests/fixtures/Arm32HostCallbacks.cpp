@@ -48,6 +48,8 @@ static uint32_t system_data_mount(const char* name,uint64_t id,unsigned char* ca
 }
 static uint64_t language_service(){return 0x53552d6e65ull;}
 static uint64_t language_make(uint32_t language){return 0x1122334400000000ull|language;}
+static uint32_t language_compare(const void* lang,const void* code){return *static_cast<const uint32_t*>(lang)==1 && !memcmp(code,"en-US\0\0\0",8);}
+static uint32_t language_compare_reverse(const void* code,const void* lang){return language_compare(lang,code);}
 static constexpr uint64_t native_file=0x4000000000001230ull;
 static uint32_t file_open(uint64_t* out,const char*,int mode){if(mode!=1)throw std::runtime_error("wrong open mode");*out=native_file;return 0;}
 static uint32_t file_read(size_t* out,uint64_t h,int64_t offset,void* data,size_t size){
@@ -208,6 +210,8 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm"))return reinterpret_cast<void*>(system_data_mount);
     if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
     if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
+    if(!strcmp(name,"_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE"))return reinterpret_cast<void*>(language_compare);
+    if(!strcmp(name,"_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE"))return reinterpret_cast<void*>(language_compare_reverse);
     if(!strcmp(name,"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci"))return reinterpret_cast<void*>(file_open);
     if(!strcmp(name,"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm"))return reinterpret_cast<void*>(file_read);
     if(!strcmp(name,"_ZN2nn2fs10CreateFileEPKcl"))return reinterpret_cast<void*>(file_create);

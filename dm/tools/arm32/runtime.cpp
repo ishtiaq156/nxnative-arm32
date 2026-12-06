@@ -70,7 +70,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -105,6 +105,8 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE",true,ServiceAdapter::SelfUid},
     {"_ZN2nn2oe18GetDesiredLanguageEv",false,ServiceAdapter::Struct8Result0},
     {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE",false,ServiceAdapter::Struct8Result1},
+    {"_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE",true,ServiceAdapter::LanguageCompare},
+    {"_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE",true,ServiceAdapter::LanguageCompareReverse},
     {"_ZN2nn3hid18InitializeDebugPadEv",false},
     {"_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE",false,ServiceAdapter::DebugPadState},
     {"_ZN2nn3hid18InitializeKeyboardEv",false},
@@ -950,6 +952,11 @@ public:
                     }else if(config)r[0]=guest_call_at(original_export(binding.name),{args[0],temporary,args[2],args[3]});
                     else r[0]=guest_call_at(original_export(binding.name),{temporary,0,0,0});
                     r[13]=saved_sp;if(opening && !r[0])audio_start(args[0]);break;
+                }
+                case ServiceAdapter::LanguageCompare:case ServiceAdapter::LanguageCompareReverse:{
+                    bool reverse=binding.adapter==ServiceAdapter::LanguageCompareReverse;
+                    auto* first=pointer(r[0],reverse?8:4,false);auto* second=pointer(r[1],reverse?4:8,false);
+                    r[0]=reinterpret_cast<u32(*)(const void*,const void*)>(fn)(first,second);break;
                 }
                 case ServiceAdapter::HidControllerSupport:{
                     // Both SDKs start the argument with signed min/max player

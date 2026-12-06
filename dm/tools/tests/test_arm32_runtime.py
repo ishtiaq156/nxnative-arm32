@@ -1750,6 +1750,31 @@ broken: udf #0''')
         self.assertEqual(r.stderr.count('linked '), 3, r.stderr)
         self.assertIn('virtual CPU=1', r.stderr)
 
+    def test_language_comparison_adapts_both_reference_orders(self):
+        for reverse, name in ((False, '_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE'),
+                              (True, '_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE')):
+            for lang, expected in ((1, 1), (2, 0)):
+                with self.subTest(reverse=reverse, lang=lang):
+                    args = 'mov r1, sp\nadd r0, sp, #8' if reverse else 'mov r0, sp\nadd r1, sp, #8'
+                    r = self.callback_fixture(name, f'''push {{r4, lr}}
+sub sp, sp, #16
+mov r0, #{lang}
+str r0, [sp]
+movw r0, #0x6e65
+movt r0, #0x552d
+str r0, [sp, #8]
+mov r0, #0x53
+str r0, [sp, #12]
+{args}
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+add sp, sp, #16
+pop {{r4, pc}}''')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f'returned r0=0x{expected:x}', r.stderr)
+
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_aggregate_language_result_uses_hidden_output_pointer(self):
         r = self.callback_fixture('_ZN2nn2oe18GetDesiredLanguageEv',
