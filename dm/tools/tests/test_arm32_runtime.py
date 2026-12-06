@@ -1915,6 +1915,41 @@ pop {{r4, pc}}''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0xacf13568', r.stderr)
 
+    def test_filesystem_priority_and_access_log_mask(self):
+        r = self.callback_fixture('_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored filesystem priority passed', r.stderr)
+        r = self.callback_fixture('_ZN2nn2fs6detail18IsEnabledAccessLogEj')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x0', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_save_data_application_id_alignment_and_uid(self):
+        def data(image):
+            image[0x900:0x905] = b'save\0'
+            image[0x920] = 0x42
+            image[0x92f] = 0x77
+        for name, args in (
+            ('_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE', 'mov r0, r4'),
+            ('_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE', 'mov r0, r4'),
+            ('_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE', 'movw r0, #0xdef0\nmovt r0, #0x9abc\nmovw r1, #0x5678\nmovt r1, #0x1234\nmov r2, r4'),
+            ('_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE', 'sub sp, sp, #8\nstr r4, [sp]\nsub r0, r4, #0x20\nmov r1, #0x55\nmovw r2, #0xdef0\nmovt r2, #0x9abc\nmovw r3, #0x5678\nmovt r3, #0x1234')):
+            with self.subTest(name=name):
+                cleanup = 'add sp, sp, #8' if 'MountSaveDataReadOnly' in name else ''
+                r = self.callback_fixture(name, f'''push {{r4, lr}}
+movw r4, #0x920
+movt r4, #0x800
+{args}
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+{cleanup}
+pop {{r4, pc}}''', mutate=data)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0x42', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_two_scalar_service_arguments(self):
         r = self.callback_fixture('_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi', 'push {lr}\nmov r0, #7\nmov r1, #9\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}')

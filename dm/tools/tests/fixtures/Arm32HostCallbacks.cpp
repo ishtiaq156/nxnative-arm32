@@ -33,6 +33,11 @@ static uint32_t vibration_batch(const uint32_t* handles,const float* values,int 
 static uint32_t size_service(size_t* out){fprintf(stderr,"authored size service invoked\n");*out=getenv("ARM32_TEST_LARGE_SIZE")?0x100000000ull:0x1000;return 0;}
 static uint64_t wide_service(){return 0x123456789abcdef0ull;}
 static void scalar_service(uint32_t a,uint32_t b){fprintf(stderr,"authored scalar args %u/%u\n",a,b);}
+static void fs_priority(uint32_t p){if(p!=7)throw std::runtime_error("filesystem priority ABI mismatch");fprintf(stderr,"authored filesystem priority passed\n");}
+static uint32_t fs_access_log(uint32_t mask){if(mask!=7)throw std::runtime_error("access log mask ABI mismatch");return 0;}
+static uint32_t fs_uid(const void* uid){auto* p=static_cast<const uint8_t*>(uid);if(p[0]!=0x42 || p[15]!=0x77)throw std::runtime_error("filesystem UID ABI mismatch");return 0x42;}
+static uint32_t fs_app_uid(uint64_t app,const void* uid){if(app!=0x123456789abcdef0ull)throw std::runtime_error("filesystem application ID ABI mismatch");return fs_uid(uid);}
+static uint32_t fs_mount_app_uid(const char* name,uint64_t app,const void* uid){if(strcmp(name,"save"))throw std::runtime_error("filesystem mount name ABI mismatch");return fs_app_uid(app,uid);}
 static void float_service(float a,float b){if(a!=0.5f || b!=1.25f)throw std::runtime_error("hard-float service ABI mismatch");fprintf(stderr,"authored float service passed\n");}
 static uint32_t report_save(void* self,const unsigned char* uid){
     if(static_cast<unsigned char*>(self)[0]!=0x44 || uid[0]!=0x55 || uid[15]!=0x66)throw std::runtime_error("report UID ABI mismatch");
@@ -209,6 +214,11 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2fs22QueryMountRomCacheSizeEPm"))return reinterpret_cast<void*>(size_service);
     if(!strcmp(name,"_ZN2nn6applet23GetAppletResourceUserIdEv"))return reinterpret_cast<void*>(wide_service);
     if(!strcmp(name,"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi"))return reinterpret_cast<void*>(scalar_service);
+    if(!strcmp(name,"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE"))return reinterpret_cast<void*>(fs_priority);
+    if(!strcmp(name,"_ZN2nn2fs6detail18IsEnabledAccessLogEj"))return reinterpret_cast<void*>(fs_access_log);
+    if(!strcmp(name,"_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE") || !strcmp(name,"_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_uid);
+    if(!strcmp(name,"_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_app_uid);
+    if(!strcmp(name,"_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_mount_app_uid);
     if(!strcmp(name,"_ZN2nn2oe24SetExpectedVolumeBalanceEff"))return reinterpret_cast<void*>(float_service);
     if(!strcmp(name,"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE"))return reinterpret_cast<void*>(report_save);
     if(!strcmp(name,"_ZN2nn3mii8Database3GetEPiPNS0_15CharInfoElementEii"))return reinterpret_cast<void*>(mii_get);

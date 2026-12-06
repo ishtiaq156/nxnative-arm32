@@ -71,7 +71,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -227,6 +227,13 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2fs15CreateDirectoryEPKc",true,ServiceAdapter::String1},
     {"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc",true,ServiceAdapter::EntryType},
     {"_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE",true,ServiceAdapter::StringUid},
+    {"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE",false,ServiceAdapter::Int1},
+    {"_ZN2nn2fs6detail18IsEnabledAccessLogEj",true,ServiceAdapter::Int1},
+    {"_ZN2nn2fs6detail18IsEnabledAccessLogEv",true},
+    {"_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE",true,ServiceAdapter::UidRef},
+    {"_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE",true,ServiceAdapter::UidRef},
+    {"_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE",true,ServiceAdapter::AppUid},
+    {"_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE",true,ServiceAdapter::MountAppUid},
     {"_ZN2nn2fs7UnmountEPKc",false,ServiceAdapter::String1},
     {"_ZN2nn2fs14CommitSaveDataEPKc",true,ServiceAdapter::String1,"_ZN2nn2fs6CommitEPKc"}
 };
@@ -1036,6 +1043,17 @@ public:
                 case ServiceAdapter::String1:{
                     auto text=string(r[0]);if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(const char*)>(fn)(text.c_str());
                     else reinterpret_cast<void(*)(const char*)>(fn)(text.c_str());break;
+                }
+                case ServiceAdapter::UidRef:
+                    r[0]=reinterpret_cast<u32(*)(const void*)>(fn)(pointer(r[0],16,false));break;
+                case ServiceAdapter::AppUid:{
+                    u64 app=u64(r[0])|(u64(r[1])<<32);
+                    r[0]=reinterpret_cast<u32(*)(u64,const void*)>(fn)(app,pointer(r[2],16,false));break;
+                }
+                case ServiceAdapter::MountAppUid:{
+                    // The 64-bit ApplicationId aligns to r2/r3, leaving UID on the stack.
+                    auto name=string(r[0]);u64 app=u64(r[2])|(u64(r[3])<<32);
+                    r[0]=reinterpret_cast<u32(*)(const char*,u64,const void*)>(fn)(name.c_str(),app,pointer(read<u32>(r[13]),16,false));break;
                 }
                 case ServiceAdapter::StringUid:{
                     auto text=string(r[0]);r[0]=reinterpret_cast<u32(*)(const char*,const void*)>(fn)(text.c_str(),pointer(r[1],16,false));break;
