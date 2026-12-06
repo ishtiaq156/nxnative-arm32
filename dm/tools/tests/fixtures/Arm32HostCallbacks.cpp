@@ -206,7 +206,20 @@ static void map_buffer_finalize(void* buffer){
     if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored map finalize ABI mismatch");
     *static_cast<uint64_t*>(buffer)=0;
 }
+static void copy_b2t(void* cb,uint64_t gpu,const void* tex,const void* view,const int* region,int flags){
+    if(!cb || gpu!=0x1122334455667788ull || !tex || *static_cast<const uint32_t*>(tex)!=0x42 || view || !region || region[0]!=3 || region[3]!=1280 || region[4]!=720 || region[5]!=1 || flags!=7)
+        throw std::runtime_error("ARM32 texture upload ABI mismatch");
+    fprintf(stderr,"authored texture upload invoked\n");
+}
+static void copy_t2b(void* cb,const void* tex,const uint32_t* view,const int* region,uint64_t gpu,int flags){
+    if(!cb || !tex || *static_cast<const uint32_t*>(tex)!=0x42 || !view || view[0]!=0x12345678 || !region || region[0]!=3 || region[3]!=1280 || region[4]!=720 || region[5]!=1 || gpu!=0x1122334455667788ull || flags!=9)
+        throw std::runtime_error("ARM32 texture readback ABI mismatch");
+    fprintf(stderr,"authored texture readback invoked\n");
+}
 static void* nvn_bootstrap(const char* name){
+    if(!strcmp(name,"nvnCommandBufferInitialize"))return reinterpret_cast<void*>(shader_program_init);
+    if(!strcmp(name,"nvnCommandBufferCopyBufferToTexture"))return reinterpret_cast<void*>(copy_b2t);
+    if(!strcmp(name,"nvnCommandBufferCopyTextureToBuffer"))return reinterpret_cast<void*>(copy_t2b);
     if(!strcmp(name,"nvnProgramInitialize"))return reinterpret_cast<void*>(shader_program_init);
     if(!strcmp(name,"nvnProgramSetShadersExt"))return reinterpret_cast<void*>(shader_program_ext);
     if(!strcmp(name,"nvnWindowBuilderSetDefaults"))return reinterpret_cast<void*>(window_defaults);

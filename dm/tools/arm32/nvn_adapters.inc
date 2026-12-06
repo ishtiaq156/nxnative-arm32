@@ -423,6 +423,20 @@ NV_VOID(nvnCommandBufferSetDepthClamp,nvn_typed<NVNcommandBuffer>(r[0],"command 
 NV_VOID(nvnCommandBufferSetConservativeRasterEnable,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),uint32_t(r[1]))
 NV_VOID(nvnCommandBufferSetSubpixelPrecisionBias,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),int(r[1]),int(r[2]))
 NV_VOID(nvnCommandBufferCopyBufferToBuffer,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),(u64(r[2])|(u64(r[3])<<32)),read<u64>(r[13]+0),size_t(read<u32>(r[13]+8)),int(read<u32>(r[13]+12)))
+// NVN buffer addresses are 64-bit GPU addresses, not guest CPU pointers.
+if(name=="nvnCommandBufferCopyBufferToTexture" || name=="nvnCommandBufferCopyTextureToBuffer" || name=="nvnCommandBufferCopyTextureToTexture"){
+    auto view=[&](u32 address){return address?static_cast<const NVNtextureView*>(pointer(address,sizeof(NVNtextureView),false)):nullptr;};
+    auto region=[&](u32 address){return static_cast<const NVNcopyRegion*>(pointer(address,sizeof(NVNcopyRegion),false));};
+    auto* cb=OBJ(NVNcommandBuffer,"command buffer",0);
+    if(name=="nvnCommandBufferCopyBufferToTexture"){
+        reinterpret_cast<NVNT_nvnCommandBufferCopyBufferToTexture>(fn)(cb,u64(r[2])|(u64(r[3])<<32),nvn_typed<NVNtexture>(read<u32>(r[13]),"texture"),view(read<u32>(r[13]+4)),region(read<u32>(r[13]+8)),int(read<u32>(r[13]+12)));
+    }else if(name=="nvnCommandBufferCopyTextureToBuffer"){
+        reinterpret_cast<NVNT_nvnCommandBufferCopyTextureToBuffer>(fn)(cb,OBJ(NVNtexture,"texture",1),view(r[2]),region(r[3]),read<u64>(r[13]),int(read<u32>(r[13]+8)));
+    }else{
+        reinterpret_cast<NVNT_nvnCommandBufferCopyTextureToTexture>(fn)(cb,OBJ(NVNtexture,"texture",1),view(r[2]),region(r[3]),nvn_typed<NVNtexture>(read<u32>(r[13]),"texture"),view(read<u32>(r[13]+4)),region(read<u32>(r[13]+8)),int(read<u32>(r[13]+12)));
+    }
+    return;
+}
 NV_VOID(nvnCommandBufferClearBuffer,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),(u64(r[2])|(u64(r[3])<<32)),size_t(read<u32>(r[13]+0)),uint32_t(read<u32>(r[13]+4)))
 NV_VOID(nvnCommandBufferReportCounter,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),NVNcounterType(r[1]),(u64(r[2])|(u64(r[3])<<32)))
 NV_VOID(nvnCommandBufferResetCounter,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),NVNcounterType(r[1]))

@@ -1105,6 +1105,72 @@ pop {r4-r6, pc}''', mutate=records)
         self.assertIn('returned r0=0x1', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_nvn_texture_copy_gpu_address_and_stack_arguments(self):
+        def data(image):
+            for i, name in enumerate(('nvnCommandBufferInitialize', 'nvnCommandBufferCopyBufferToTexture', 'nvnCommandBufferCopyTextureToBuffer')):
+                raw = name.encode() + b'\0'
+                at = 0x1100 + 0x40 * i
+                image[at:at+len(raw)] = raw
+            struct.pack_into('<I', image, 0x1200, 0x42)
+            struct.pack_into('<I', image, 0x1280, 0x12345678)
+            struct.pack_into('<6i', image, 0x12a0, 3, 0, 0, 1280, 720, 1)
+        r = self.callback_fixture('nvnBootstrapLoader', """push {r4-r8, lr}
+sub sp, sp, #24
+movw r4, #0x1020
+movt r4, #0x800
+ldr r4, [r4]
+movw r5, #0x1100
+movt r5, #0x800
+mov r0, r5
+blx r4
+mov r8, r0
+add r7, sp, #16
+mov r0, r7
+mov r1, #0
+blx r8
+add r0, r5, #0x40
+blx r4
+mov r8, r0
+add r6, r5, #0x100
+str r6, [sp]
+mov r0, #0
+str r0, [sp, #4]
+add r0, r6, #0xa0
+str r0, [sp, #8]
+mov r0, #7
+str r0, [sp, #12]
+mov r0, r7
+mov r1, #99
+movw r2, #0x7788
+movt r2, #0x5566
+movw r3, #0x3344
+movt r3, #0x1122
+blx r8
+add r0, r5, #0x80
+blx r4
+mov r8, r0
+movw r2, #0x7788
+movt r2, #0x5566
+movw r3, #0x3344
+movt r3, #0x1122
+str r2, [sp]
+str r3, [sp, #4]
+mov r0, #9
+str r0, [sp, #8]
+mov r0, r7
+mov r1, r6
+add r2, r6, #0x80
+add r3, r6, #0xa0
+blx r8
+mov r0, #42
+add sp, sp, #24
+pop {r4-r8, pc}""", mutate=data, extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored texture upload invoked', r.stderr)
+        self.assertIn('authored texture readback invoked', r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_nvn_window_active_texture_count_round_trip(self):
         def names(image):
             for i, name in enumerate(('nvnWindowBuilderSetDefaults', 'nvnWindowBuilderSetNumActiveTextures',
