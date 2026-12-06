@@ -10,6 +10,38 @@
 #define NV_FINAL(N,T,K) case nvn_tag(#N): if(name!=#N)break; {std::optional<CpuMapMutation> mutation;if constexpr(std::is_same_v<T,NVNmemoryPool> || std::is_same_v<T,NVNbuffer>)mutation.emplace(*this);u32 guest=r[0];reinterpret_cast<NVNT_##N>(fn)(nvn_typed<T>(guest,K));{std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);command_callbacks.erase(guest);}return;}
 
 switch(tag){
+// Device setup and discovery use the same checked hash dispatch as all
+// other adapters; ordinary state/recording calls need not scan these names.
+case nvn_tag("nvnDeviceGetProcAddress"):
+    if(name!="nvnDeviceGetProcAddress")break;
+    {auto text=string(r[1]);auto* device=nvn_object(r[0],"device",0x3000);
+     r[0]=nvn_function(text,reinterpret_cast<void*(*)(const void*,const char*)>(fn)(device,text.c_str()));return;}
+case nvn_tag("nvnDeviceBuilderSetDefaults"):
+    if(name!="nvnDeviceBuilderSetDefaults")break;
+    {auto* builder=nvn_object(r[0],"device builder",64,true);reinterpret_cast<void(*)(void*)>(fn)(builder);return;}
+case nvn_tag("nvnDeviceBuilderSetFlags"):
+    if(name!="nvnDeviceBuilderSetFlags")break;
+    reinterpret_cast<void(*)(void*,int)>(fn)(nvn_object(r[0],"device builder",64),r[1]);return;
+case nvn_tag("nvnDeviceInitialize"):
+    if(name!="nvnDeviceInitialize")break;
+    {auto* device=nvn_object(r[0],"device",0x3000,true);auto* builder=nvn_object(r[1],"device builder",64);
+     r[0]=reinterpret_cast<uint8_t(*)(void*,const void*)>(fn)(device,builder);return;}
+case nvn_tag("nvnDeviceGetInteger"):
+    if(name!="nvnDeviceGetInteger")break;
+    {auto* device=nvn_object(r[0],"device",0x3000);auto* out=pointer(r[2],4,true);
+     reinterpret_cast<void(*)(const void*,int,void*)>(fn)(device,r[1],out);return;}
+case nvn_tag("nvnDeviceSetWindowOriginMode"):
+case nvn_tag("nvnDeviceSetDepthMode"):
+    if(name!="nvnDeviceSetWindowOriginMode" && name!="nvnDeviceSetDepthMode")break;
+    reinterpret_cast<void(*)(void*,int)>(fn)(nvn_object(r[0],"device",0x3000),r[1]);return;
+case nvn_tag("nvnDeviceSetDebugLabel"):
+    if(name!="nvnDeviceSetDebugLabel")break;
+    {auto label=string(r[1]);reinterpret_cast<void(*)(void*,const char*)>(fn)(nvn_object(r[0],"device",0x3000),label.c_str());return;}
+case nvn_tag("nvnDeviceFinalize"):
+    if(name!="nvnDeviceFinalize")break;
+    {u32 guest=r[0];reinterpret_cast<void(*)(void*)>(fn)(nvn_object(guest,"device",0x3000));
+     std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);return;}
+
 NV_32(nvnProgramInitialize,NEW(NVNprogram,"program",0),OBJ(NVNdevice,"device",1))
 NV_FINAL(nvnProgramFinalize,NVNprogram,"program")
 case nvn_tag("nvnProgramSetShaders"):
@@ -179,7 +211,7 @@ case nvn_tag("nvnTextureReadTexelsStrided"):
     int bytes=host.format_block(format,&bw,&bh);
     if(bytes<=0 || bw<=0 || bh<=0 || area->width<=0 || area->height<=0 || area->depth<=0)throw std::runtime_error("invalid ARM32 texture transfer extent");
     u64 width=(u64(area->width)+bw-1)/bw*bytes,rows=(u64(area->height)+bh-1)/bh;
-    bool strided=name.ends_with("Strided"),reading=name.find("Read")!=std::string::npos;
+    bool strided=name.ends_with("Strided"),reading=name.find("Read")!=std::string_view::npos;
     int64_t row=strided?int32_t(read<u32>(r[13])):0,image=strided?int32_t(read<u32>(r[13]+4)):0;
     if(row<0 || image<0)throw std::runtime_error("negative ARM32 texture transfer stride");
     u64 stride=row?u64(row):width,slice=image?u64(image):stride*rows;

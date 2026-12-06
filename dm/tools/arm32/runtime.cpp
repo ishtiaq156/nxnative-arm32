@@ -999,32 +999,11 @@ public:
     void invoke_nvn(size_t index){
         auto& r=regs();auto* entry=nvn_entries.at(index).load(std::memory_order_acquire);
         if(!entry){fail("unpublished ARM32 NVN trampoline");return;}
-        auto fn=entry->pointer;auto& name=entry->name;u64 tag=entry->tag;
+        auto fn=entry->pointer;std::string_view name=entry->name;u64 tag=entry->tag;
         report_nvn(*entry);
         try{
-            if(name=="nvnDeviceGetProcAddress"){
-                auto text=string(r[1]);auto* device=nvn_object(r[0],"device",0x3000);
-                r[0]=nvn_function(text,reinterpret_cast<void*(*)(const void*,const char*)>(fn)(device,text.c_str()));
-            }else if(name=="nvnDeviceBuilderSetDefaults"){
-                auto* builder=nvn_object(r[0],"device builder",64,true);reinterpret_cast<void(*)(void*)>(fn)(builder);
-            }else if(name=="nvnDeviceBuilderSetFlags"){
-                reinterpret_cast<void(*)(void*,int)>(fn)(nvn_object(r[0],"device builder",64),r[1]);
-            }else if(name=="nvnDeviceInitialize"){
-                auto* device=nvn_object(r[0],"device",0x3000,true);auto* builder=nvn_object(r[1],"device builder",64);
-                r[0]=reinterpret_cast<uint8_t(*)(void*,const void*)>(fn)(device,builder);
-            }else if(name=="nvnDeviceGetInteger"){
-                auto* device=nvn_object(r[0],"device",0x3000);auto* out=pointer(r[2],4,true);
-                reinterpret_cast<void(*)(const void*,int,void*)>(fn)(device,r[1],out);
-            }else if(name=="nvnDeviceSetWindowOriginMode" || name=="nvnDeviceSetDepthMode"){
-                reinterpret_cast<void(*)(void*,int)>(fn)(nvn_object(r[0],"device",0x3000),r[1]);
-            }else if(name=="nvnDeviceSetDebugLabel"){
-                auto label=string(r[1]);reinterpret_cast<void(*)(void*,const char*)>(fn)(nvn_object(r[0],"device",0x3000),label.c_str());
-            }else if(name=="nvnDeviceFinalize"){
-                u32 guest=r[0];reinterpret_cast<void(*)(void*)>(fn)(nvn_object(guest,"device",0x3000));{std::lock_guard<std::recursive_mutex> lock(object_mutex);retire_nvn_object(guest);}
-            }else {
 #include "nvn_adapters.inc"
-                throw std::runtime_error("ARM32 NVN adapter not implemented: "+name);
-            }
+            throw std::runtime_error("ARM32 NVN adapter not implemented: "+entry->name);
         }catch(const std::exception& e){fail(e.what());}
     }
     // Native callbacks run with the translation core stopped, so a later host
