@@ -70,6 +70,10 @@ static float sampler_bias(const void*){return 1.25f;}
 static uint32_t texture_flags(const void*){throw std::runtime_error("invalid texture reached native host");}
 static void vertex_defaults(void* p){memset(p,0,16);static_cast<uint32_t*>(p)[0]=0x25;}
 static uint32_t vertex_format(const void* p){return static_cast<const uint32_t*>(p)[0];}
+static void window_defaults(void* p){*static_cast<int*>(p)=1;}
+static void window_active_set(void* p,int count){if(!p || (count!=2 && count!=3))throw std::runtime_error("window active texture ABI mismatch");*static_cast<int*>(p)=count;}
+static int window_active_get(const void* p){return *static_cast<const int*>(p);}
+static uint8_t window_initialize(void* p,const void* builder){if(!p || !builder)throw std::runtime_error("window initialize ABI mismatch");*static_cast<int*>(p)=*static_cast<const int*>(builder);return 1;}
 static uint8_t* authored_map_backing;
 static unsigned authored_map_calls;
 static uintptr_t authored_guard_page;
@@ -108,6 +112,10 @@ static void map_buffer_finalize(void* buffer){
     *static_cast<uint64_t*>(buffer)=0;
 }
 static void* nvn_bootstrap(const char* name){
+    if(!strcmp(name,"nvnWindowBuilderSetDefaults"))return reinterpret_cast<void*>(window_defaults);
+    if(!strcmp(name,"nvnWindowBuilderSetNumActiveTextures") || !strcmp(name,"nvnWindowSetNumActiveTextures"))return reinterpret_cast<void*>(window_active_set);
+    if(!strcmp(name,"nvnWindowBuilderGetNumActiveTextures") || !strcmp(name,"nvnWindowGetNumActiveTextures"))return reinterpret_cast<void*>(window_active_get);
+    if(!strcmp(name,"nvnWindowInitialize"))return reinterpret_cast<void*>(window_initialize);
     if(!strcmp(name,"nvnTextureViewSetDefaults"))return reinterpret_cast<void*>(view_defaults);
     if(!strcmp(name,"nvnCommandBufferClearDepthStencil"))return reinterpret_cast<void*>(clear_depth);
     if(!strcmp(name,"nvnSamplerBuilderGetLodBias"))return reinterpret_cast<void*>(sampler_bias);

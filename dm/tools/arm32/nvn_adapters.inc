@@ -175,6 +175,14 @@ NV_VOID(nvnWindowBuilderSetDefaults,NEW(NVNwindowBuilder,"window builder",0))
 NV_VOID(nvnWindowBuilderSetDevice,NEW(NVNwindowBuilder,"window builder",0),OBJ(NVNdevice,"device",1))
 NV_VOID(nvnWindowBuilderSetNativeWindow,OBJ(NVNwindowBuilder,"window builder",0),native_object(r[1],"native window"))
 NV_VOID(nvnWindowBuilderSetPresentInterval,OBJ(NVNwindowBuilder,"window builder",0),int(r[1]))
+// The native backend implements these NVN entry points without generated
+// prototypes. Pass the translated opaque object and signed texture count.
+if(name=="nvnWindowBuilderSetNumActiveTextures"){
+    reinterpret_cast<void(*)(NVNwindowBuilder*,int)>(fn)(OBJ(NVNwindowBuilder,"window builder",0),int(r[1]));return;
+}
+if(name=="nvnWindowBuilderGetNumActiveTextures"){
+    r[0]=reinterpret_cast<int(*)(const NVNwindowBuilder*)>(fn)(OBJ(NVNwindowBuilder,"window builder",0));return;
+}
 if(name=="nvnWindowBuilderSetTextures"){
     int count=int(r[1]);if(count<0 || count>16)throw std::runtime_error("invalid ARM32 window texture count");
     pointer(r[2],size_t(count)*4,false);std::vector<NVNtexture*> textures;
@@ -187,6 +195,12 @@ NV_FINAL(nvnWindowFinalize,NVNwindow,"window")
 NV_32(nvnWindowBuilderGetPresentInterval,OBJ(NVNwindowBuilder,"window builder",0))
 NV_32(nvnWindowGetPresentInterval,OBJ(NVNwindow,"window",0))
 NV_VOID(nvnWindowSetPresentInterval,OBJ(NVNwindow,"window",0),int(r[1]))
+if(name=="nvnWindowSetNumActiveTextures"){
+    reinterpret_cast<void(*)(NVNwindow*,int)>(fn)(OBJ(NVNwindow,"window",0),int(r[1]));return;
+}
+if(name=="nvnWindowGetNumActiveTextures"){
+    r[0]=reinterpret_cast<int(*)(const NVNwindow*)>(fn)(OBJ(NVNwindow,"window",0));return;
+}
 NV_VOID(nvnWindowSetCrop,OBJ(NVNwindow,"window",0),int(r[1]),int(r[2]),int(r[3]),int(read<u32>(r[13])))
 NV_VOID(nvnWindowGetCrop,OBJ(NVNwindow,"window",0),static_cast<NVNrectangle*>(pointer(r[1],sizeof(NVNrectangle),true)))
 NV_32(nvnQueueAcquireTexture,OBJ(NVNqueue,"queue",0),OBJ(NVNwindow,"window",1),static_cast<int*>(pointer(r[2],4,true)))

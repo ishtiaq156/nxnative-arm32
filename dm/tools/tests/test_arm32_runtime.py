@@ -961,6 +961,61 @@ pop {r4, pc}''', mutate=original)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0x123', r.stderr)
 
+    def test_nvn_window_active_texture_count_round_trip(self):
+        def names(image):
+            for i, name in enumerate(('nvnWindowBuilderSetDefaults', 'nvnWindowBuilderSetNumActiveTextures',
+                                      'nvnWindowBuilderGetNumActiveTextures', 'nvnWindowInitialize',
+                                      'nvnWindowSetNumActiveTextures', 'nvnWindowGetNumActiveTextures')):
+                raw = name.encode() + b'\0'
+                at = 0x900 + 0x40 * i
+                image[at:at+len(raw)] = raw
+        r = self.callback_fixture('nvnBootstrapLoader', '''push {r4-r8, lr}
+sub sp, sp, #16
+movw r4, #0x820
+movt r4, #0x800
+ldr r4, [r4]
+movw r5, #0x900
+movt r5, #0x800
+mov r0, r5
+blx r4
+mov r6, r0
+mov r0, sp
+blx r6
+add r0, r5, #0x40
+blx r4
+mov r6, r0
+mov r0, sp
+mov r1, #2
+blx r6
+add r0, r5, #0x80
+blx r4
+mov r6, r0
+mov r0, sp
+blx r6
+mov r7, r0
+add r0, r5, #0xc0
+blx r4
+mov r6, r0
+add r0, sp, #8
+mov r1, sp
+blx r6
+add r0, r5, #0x100
+blx r4
+mov r6, r0
+add r0, sp, #8
+mov r1, #3
+blx r6
+add r0, r5, #0x140
+blx r4
+mov r6, r0
+add r0, sp, #8
+blx r6
+add r0, r0, r7
+add sp, sp, #16
+pop {r4-r8, pc}''', mutate=names)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x5', r.stderr)
+
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_nvn_hard_float_argument_does_not_shift_integer_registers(self):
         r = self.callback_fixture('nvnBootstrapLoader', '''.fpu neon
