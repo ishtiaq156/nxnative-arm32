@@ -1750,6 +1750,40 @@ broken: udf #0''')
         self.assertEqual(r.stderr.count('linked '), 3, r.stderr)
         self.assertIn('virtual CPU=1', r.stderr)
 
+    def test_audio_device_notifications_and_name_layouts(self):
+        for name, size, is_list, result in (
+                ('_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE', 0x40, False, 0x499),
+                ('_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE', 0x40, False, 0x499),
+                ('_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi', 0x100, True, 1),
+                ('_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi', 0x100, True, 1),
+                ('_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE', 0x100, False, None),
+                ('_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE', 0x100, False, None)):
+            with self.subTest(name=name):
+                check = f'movw r2, #{result}\ncmp r0, r2\nbne bad' if result is not None else ''
+                r = self.callback_fixture(name, f'''push {{r4, lr}}
+sub sp, sp, #0x300
+mov r0, #0x77
+strb r0, [sp, #{size}]
+mov r0, sp
+mov r1, #2
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+{check}
+ldrb r0, [sp, #{size-1}]
+ldrb r1, [sp, #{size}]
+add r0, r0, r1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #0x300
+pop {{r4, pc}}''')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0xb9', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_time_posix_and_calendar_guest_layouts(self):
         r = self.callback_fixture(['_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE',
                                    '_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE',

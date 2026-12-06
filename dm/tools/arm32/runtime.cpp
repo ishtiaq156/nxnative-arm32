@@ -70,7 +70,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -179,6 +179,13 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvj",true,ServiceAdapter::AudioOpen,"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"},
     {"_ZN2nn6applet23GetAppletResourceUserIdEv",false,ServiceAdapter::Struct8Result0},
     {"_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf",false,ServiceAdapter::AudioDeviceVolume},
+    {"_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE",true,ServiceAdapter::AudioDeviceEvent},
+    {"_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE",true,ServiceAdapter::AudioDeviceEvent},
+    {"_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi",true,ServiceAdapter::AudioDeviceNames},
+    {"_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi",true,ServiceAdapter::AudioDeviceNames},
+    {"_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE",false,ServiceAdapter::AudioDeviceName},
+    {"_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE",false,ServiceAdapter::AudioDeviceName},
+    {"_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv",true},
     {"_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE",false,ServiceAdapter::AudioClose},
     {"_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv",true,ServiceAdapter::AudioExecute},
     {"_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb",false,ServiceAdapter::Int1},
@@ -939,6 +946,15 @@ public:
                     auto* handles=pointer(r[0],size_t(count)*4,false);auto* values=pointer(r[1],size_t(count)*16,false);
                     r[0]=reinterpret_cast<u32(*)(const void*,const void*,int)>(fn)(handles,values,count);break;
                 }
+                case ServiceAdapter::AudioDeviceEvent:
+                    r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],0x40,true));break;
+                case ServiceAdapter::AudioDeviceNames:{
+                    int count=int32_t(r[1]);if(count>1024)throw std::runtime_error("invalid ARM32 audio device count");
+                    auto* names=r[0] && count>0?pointer(r[0],size_t(count)*0x100,true):nullptr;
+                    r[0]=reinterpret_cast<int(*)(void*,int)>(fn)(names,count);break;
+                }
+                case ServiceAdapter::AudioDeviceName:
+                    reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],0x100,true));break;
                 case ServiceAdapter::AudioDeviceVolume:
                     reinterpret_cast<void(*)(const char*,float)>(fn)(static_cast<const char*>(pointer(r[0],256,false)),float_arg(0));break;
                 case ServiceAdapter::AudioInit:{

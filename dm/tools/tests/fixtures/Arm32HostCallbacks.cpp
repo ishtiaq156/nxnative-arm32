@@ -49,6 +49,9 @@ static uint32_t system_data_mount(const char* name,uint64_t id,unsigned char* ca
 static uint64_t language_service(){return 0x53552d6e65ull;}
 static uint64_t language_make(uint32_t language){return 0x1122334400000000ull|language;}
 static uint32_t time_posix(void* out){uint64_t t=0x123456789abcdef0ull;memcpy(out,&t,8);return 0;}
+static uint32_t audio_device_event(void* event){static_cast<uint8_t*>(event)[0x3f]=0x42;return 0x499;}
+static void audio_device_name(void* name){memset(name,0,0x100);static_cast<uint8_t*>(name)[0xff]=0x42;}
+static int audio_device_names(void* names,int count){if(count==0 && !names)return 0;if(count!=2 || !names)throw std::runtime_error("audio device count ABI mismatch");audio_device_name(names);return 1;}
 static uint32_t time_calendar(void* cal,void* info,const void* pt){uint64_t t;memcpy(&t,pt,8);if(t!=0x123456789abcdef0ull)throw std::runtime_error("calendar POSIX time ABI mismatch");if(cal)memset(cal,0x42,8);if(info)memset(info,0x43,24);return 0;}
 static uint64_t time_calendar_utc(const void* pt){uint64_t t;memcpy(&t,pt,8);if(t!=0x123456789abcdef0ull)throw std::runtime_error("UTC calendar POSIX time ABI mismatch");return 0x1122334455667788ull;}
 static uint32_t language_compare(const void* lang,const void* code){return *static_cast<const uint32_t*>(lang)==1 && !memcmp(code,"en-US\0\0\0",8);}
@@ -214,6 +217,9 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
     if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
     if(!strcmp(name,"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_posix);
+    if(!strcmp(name,"_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE") || !strcmp(name,"_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE"))return reinterpret_cast<void*>(audio_device_event);
+    if(!strcmp(name,"_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi") || !strcmp(name,"_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi"))return reinterpret_cast<void*>(audio_device_names);
+    if(!strcmp(name,"_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE") || !strcmp(name,"_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE"))return reinterpret_cast<void*>(audio_device_name);
     if(!strcmp(name,"_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_calendar);
     if(!strcmp(name,"_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_calendar_utc);
     if(!strcmp(name,"_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE"))return reinterpret_cast<void*>(language_compare);
