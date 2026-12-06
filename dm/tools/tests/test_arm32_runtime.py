@@ -19,7 +19,7 @@ class Arm32Runtime(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def fixture(self, assembly, mutate=None):
+    def fixture(self, assembly, mutate=None, *, name='fixture', base=0x08000000, append=False, extra_seeds=(), extended=False):
         src, elf = self.root / 'source.s', self.root / 'source.o'
         src.write_text('.syntax unified\n.text\n.arm\n' + assembly + '\n')
         subprocess.run(['clang', '-target', 'armv7-none-eabi', '-c', str(src), '-o', str(elf)], check=True, capture_output=True)
@@ -30,25 +30,27 @@ class Arm32Runtime(unittest.TestCase):
         names = raw[sections[strings][4]:sections[strings][4]+sections[strings][5]]
         sec = next(s for s in sections if names[s[0]:].split(b'\0')[0] == b'.text')
         code = raw[sec[4]:sec[4]+sec[5]]
-        self.assertLessEqual(len(code), 0xc0)
-        image = bytearray(4096)
+        dynamic, strings, symbols, hashes, data = (0x400, 0x500, 0x900, 0xb00, 0x1000) if extended else (0x100, 0x200, 0x400, 0x600, 0x800)
+        self.assertLessEqual(len(code), dynamic-0x40)
+        image = bytearray(data*2)
         struct.pack_into('<I', image, 4, 8)
-        struct.pack_into('<II', image, 8, 0x30444f4d, 0x100-8)
-        entries = [(4, 0x600), (5, 0x200), (6, 0x400), (11, 16), (0, 0)]
-        for i, row in enumerate(entries): struct.pack_into('<II', image, 0x100+i*8, *row)
-        name = b'\0_ZN2nn4init5StartEjjPFvvES2_\0'
-        image[0x200:0x200+len(name)] = name
-        struct.pack_into('<IIIBBH', image, 0x410, 1, 0x40, len(code), 0x12, 0, 1)
-        struct.pack_into('<5I', image, 0x600, 1, 2, 1, 0, 0)
+        struct.pack_into('<II', image, 8, 0x30444f4d, dynamic-8)
+        entries = [(4, hashes), (5, strings), (6, symbols), (11, 16), (0, 0)]
+        for i, row in enumerate(entries): struct.pack_into('<II', image, dynamic+i*8, *row)
+        start_name = b'\0_ZN2nn4init5StartEjjPFvvES2_\0'
+        image[strings:strings+len(start_name)] = start_name
+        struct.pack_into('<IIIBBH', image, symbols+16, 1, 0x40, len(code), 0x12, 0, 1)
+        struct.pack_into('<5I', image, hashes, 1, 2, 1, 0, 0)
         image[0x40:0x40+len(code)] = code
         if mutate: mutate(image)
-        (self.root / 'fixture.image').write_bytes(image)
-        (self.root / 'fixture.seeds').write_text('8000040\n')
-        result = subprocess.run([COMPILER, str(self.root/'fixture.image'), '256', '134217728', str(self.root/'fixture.seeds'), str(self.root/'fixture.a32obj')], capture_output=True, text=True)
+        (self.root / (name+'.image')).write_bytes(image)
+        (self.root / (name+'.seeds')).write_text(''.join(f'{base+offset:x}\n' for offset in (0x40, *extra_seeds)))
+        result = subprocess.run([COMPILER, str(self.root/(name+'.image')), str(dynamic), str(base), str(self.root/(name+'.seeds')), str(self.root/(name+'.a32obj'))], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        image_hash = hashlib.sha256((self.root/'fixture.image').read_bytes()).hexdigest()
-        obj_hash = hashlib.sha256((self.root/'fixture.a32obj').read_bytes()).hexdigest()
-        (self.root/'modules.tsv').write_text(f'fixture\t134217728\t256\t2048\t4096\t{image_hash}\t{obj_hash}\n')
+        image_hash = hashlib.sha256((self.root/(name+'.image')).read_bytes()).hexdigest()
+        obj_hash = hashlib.sha256((self.root/(name+'.a32obj')).read_bytes()).hexdigest()
+        with (self.root/'modules.tsv').open('a' if append else 'w') as manifest:
+            manifest.write(f'{name}\t{base}\t{dynamic}\t{data}\t4096\t{image_hash}\t{obj_hash}\n')
 
     def boot(self):
         return subprocess.run([RUNTIME, str(self.root)], capture_output=True, text=True, timeout=30)
@@ -385,22 +387,23 @@ bx lr''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0xd401', r.stderr)
 
-    def callback_fixture(self, name, assembly=None, env=None, mutate=None):
+    def callback_fixture(self, name, assembly=None, env=None, mutate=None, *, extended=False, extra_seeds=()):
         def symbols(image):
             names = [name] if isinstance(name, str) else name
-            pos = 0x240
+            dynamic, strings, symtab, hashes, rel, got = (0x400, 0x500, 0x900, 0xb00, 0xc00, 0x1020) if extended else (0x100, 0x200, 0x400, 0x600, 0x700, 0x820)
+            pos = strings+0x40
             for i, symbol in enumerate(names):
                 raw = symbol.encode()+b'\0'
                 image[pos:pos+len(raw)] = raw
-                struct.pack_into('<IIIBBH', image, 0x420+16*i, pos-0x200, 0xf0, 4, 0x12, 0, 1)
-                struct.pack_into('<II', image, 0x700+8*i, 0x820+4*i, ((2+i) << 8) | 22)
+                struct.pack_into('<IIIBBH', image, symtab+32+16*i, pos-strings, dynamic-16, 4, 0x12, 0, 1)
+                struct.pack_into('<II', image, rel+8*i, got+4*i, ((2+i) << 8) | 22)
                 pos += len(raw)
-            self.assertLess(pos, 0x400)
-            struct.pack_into('<I', image, 0xf0, 0xe7f000f0)  # The original must not be called.
-            struct.pack_into('<I', image, 0x604, 2+len(names))
-            struct.pack_into('<6I', image, 0x120, 17, 0x700, 18, 8*len(names), 0, 0)
+            self.assertLess(pos, symtab)
+            struct.pack_into('<I', image, dynamic-16, 0xe7f000f0)  # The original must not be called.
+            struct.pack_into('<I', image, hashes+4, 2+len(names))
+            struct.pack_into('<6I', image, dynamic+0x20, 17, rel, 18, 8*len(names), 0, 0)
             if mutate: mutate(image)
-        self.fixture(assembly or 'push {lr}\nmov r0, #7\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}', symbols)
+        self.fixture(assembly or 'push {lr}\nmov r0, #7\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}', symbols, extended=extended, extra_seeds=extra_seeds)
         return subprocess.run([CALLBACK_HOST, str(self.root)], capture_output=True, text=True, timeout=30, env=env)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
