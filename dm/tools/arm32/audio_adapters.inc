@@ -4,6 +4,7 @@ struct AudioState {
     std::atomic<bool> open{false};u32 allocation=0,thread_type=0;
     std::array<u32,2> handle{};std::vector<int16_t> frame;
     std::recursive_mutex render_mutex;u64 frames=0,nonsilent=0;
+    arm32_audio::Layout layout=arm32_audio::Layout::unknown;unsigned incomplete=0;
 } audio;
 u32 arm_immediate(u32 instruction){return std::rotr(instruction&255,int((instruction>>8)&15)*2);}
 u32 arm_branch_target(u32 pc,u32 instruction){
@@ -42,7 +43,7 @@ void audio_start(u32 handle){
     std::array<u32,2> tail{0x10000,9};
     u32 result=guest_call_at(original_export("_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_ji"),{audio.thread_type,ReturnPC+48,0,stack},tail);
     if(result)throw std::runtime_error("ARM32 audio CreateThread failed "+hex(result));
-    audio.frames=audio.nonsilent=0;audio.open=true;
+    audio.frames=audio.nonsilent=0;audio.layout=arm32_audio::Layout::unknown;audio.incomplete=0;audio.open=true;
     guest_call_at(original_export("_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"),{audio.thread_type,0,0,0});
     log("ARM32 audio: SDK worker started, CPU/manual renderer paced by native output");
 }
@@ -96,20 +97,32 @@ void audio_capture(u32 list,u32 capacity){
     u32 count=read<u32>(list+4),mix=read<u32>(list+8),buffers=read<u32>(list+12),samples=read<u32>(list+16),rate=read<u32>(list+20);
     if(!count)return;
     if(count>100000 || !samples || samples>1024)throw std::runtime_error("invalid ARM32 audio command header");
+    auto bytes=std::span<const uint8_t>(static_cast<const uint8_t*>(pointer(list,capacity,false)),capacity);
+    using arm32_audio::Layout;
+    if(audio.layout==Layout::unknown){
+        audio.layout=arm32_audio::detect(bytes,count);
+        if(audio.layout==Layout::unknown){
+            // Like the native renderer, do not infer an ABI from an incomplete
+            // or ambiguous list before the game's first RequestUpdate.
+            if(++audio.incomplete==1)log("ARM32 audio: incomplete or ambiguous initial command list; waiting for a complete layout");
+            if(audio.incomplete>200)throw std::runtime_error("unrecognized ARM32 audio command layout after startup");
+            return;
+        }
+        log(std::string("ARM32 audio: command layout ")+(audio.layout==Layout::legacy?"legacy (size/ID)":"modern (enabled/ID/size)"));
+    }
+    if(!arm32_audio::walks(bytes,count,audio.layout))throw std::runtime_error("malformed ARM32 audio command list");
     u32 at=0x18;
     for(u32 i=0;i<count;i++){
-        if(at>capacity || capacity-at<0x14 || read<u32>(list+at)!=0xcafebabe)throw std::runtime_error("unrecognized ARM32 audio command layout");
-        u32 command=list+at,size=read<uint16_t>(command+4),id=read<uint16_t>(command+6);
-        if(size<0x14 || size>capacity-at)throw std::runtime_error("invalid ARM32 audio command size");
-        if(id==15 && read<uint8_t>(command+0x10)){
-            // SDK 4's 32-bit DeviceSink: 0x128 bytes, pointer at +0x118,
-            // count +0x11c and signed byte input indices +0x120. The SDK wrote
-            // these fields; do not reinterpret the native 64-bit command layout.
-            if(size!=0x128 || rate!=48000)throw std::runtime_error("unsupported ARM32 DeviceSink layout or sample rate");
+        arm32_audio::Command cmd{};if(!arm32_audio::command_at(bytes,at,audio.layout,cmd))throw std::runtime_error("invalid ARM32 audio command");
+        u32 command=list+at,size=cmd.size;
+        if(arm32_audio::device_sink(audio.layout,cmd) && cmd.enabled){
+            // Both verified A32 sinks have pointer +0x118 and count +0x11c.
+            // Legacy indices are s8; the modern 0x130-byte sink uses s16.
+            if(rate!=48000)throw std::runtime_error("unsupported ARM32 DeviceSink sample rate");
             u32 inputs=read<u32>(command+0x11c);if(!inputs)return;
             if(inputs>6)throw std::runtime_error("invalid ARM32 DeviceSink input count");
             std::array<u32,6> channels{};
-            for(u32 c=0;c<inputs;c++){int index=read<int8_t>(command+0x120+c);if(index<0 || u32(index)>=buffers)throw std::runtime_error("ARM32 DeviceSink input exceeds mix buffers");channels[c]=mix+u32(index)*samples*4;pointer(channels[c],samples*4,false);}
+            for(u32 c=0;c<inputs;c++){int index=arm32_audio::input_index(bytes,audio.layout,cmd,c);if(index<0 || u32(index)>=buffers)throw std::runtime_error("ARM32 DeviceSink input exceeds mix buffers");u64 addr=u64(mix)+u64(index)*samples*4;if(addr>UINT32_MAX)throw std::runtime_error("ARM32 DeviceSink mix address overflow");channels[c]=u32(addr);pointer(channels[c],samples*4,false);}
             audio.frame.resize(samples*2);bool loud=false;
             for(u32 s=0;s<samples;s++){
                 auto value=[&](unsigned c)->int64_t{return read<int32_t>(channels[c]+s*4);};

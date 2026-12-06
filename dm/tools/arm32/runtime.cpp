@@ -4,6 +4,7 @@
 #include "guest_memory_lock.h"
 #include "core_turn_queue.h"
 #include "core_executor.h"
+#include "audio_command_layout.h"
 #include "../../gfx/nvn/nvn_protos.h"
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/exclusive_monitor.h>
