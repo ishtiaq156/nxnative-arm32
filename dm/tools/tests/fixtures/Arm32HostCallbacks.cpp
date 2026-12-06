@@ -253,16 +253,18 @@ static uint64_t buffer_address(const void* buffer){
     return 0x123456789abcdef0ull;
 }
 static unsigned record_checks,record_calls;
+static const void* authored_checked_record_buffer;
 static void (*authored_record_cb)(void*,int,size_t,void*);
 static void* authored_record_data;
 static int record_inline(const void* cb){
     if(!cb)throw std::runtime_error("record guard got no command buffer");
+    authored_checked_record_buffer=cb;
     return ++record_checks==1;
 }
 static void record_callback_set(void*,void (*cb)(void*,int,size_t,void*)){authored_record_cb=cb;}
 static void record_callback_data(void*,void* data){authored_record_data=data;}
 static void record_texture(void* cb,int stage,int slot,uint64_t handle){
-    if(!cb || stage!=1 || slot!=3 || handle!=0x123456789abcdef0ull)
+    if(!cb || cb!=authored_checked_record_buffer || stage!=1 || slot!=3 || handle!=0x123456789abcdef0ull)
         throw std::runtime_error("authored record ABI mismatch");
     unsigned n=++record_calls;
     if(n==2){

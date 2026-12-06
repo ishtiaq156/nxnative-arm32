@@ -1000,8 +1000,16 @@ public:
         throw std::runtime_error("NVN returned an unregistered native object");
     }
     void invoke_nvn(size_t index){
-        auto& r=regs();auto* entry=nvn_entries.at(index).load(std::memory_order_acquire);
+        auto* entry=nvn_entries.at(index).load(std::memory_order_acquire);
         if(!entry){fail("unpublished ARM32 NVN trampoline");return;}
+        invoke_nvn(*entry);
+    }
+    void invoke_nvn(NvnFunction& binding,NVNcommandBuffer* checked_buffer=nullptr){
+        auto& r=regs();auto* entry=&binding;
+        // Only the bounded inline-record caller supplies this pointer. The
+        // allocation guard already resolved this same r0 object; no callback
+        // or guest code can intervene before the selected adapter records it.
+        auto record_buffer=[&]{return checked_buffer?checked_buffer:nvn_typed<NVNcommandBuffer>(r[0],"command buffer");};
         auto fn=entry->pointer;std::string_view name=entry->name;u64 tag=entry->tag;
         report_nvn(*entry);
         try{
@@ -1443,11 +1451,11 @@ public:
                         return;
                     }
                 }
-                if(inline_nvn && entry->inline_state){invoke_nvn(i);return;}
+                if(inline_nvn && entry->inline_state){invoke_nvn(*entry);return;}
                 if(inline_nvn && inline_record && entry->inline_record && host.nvn_record_inline){
                     try{
                         auto* cb=nvn_typed<NVNcommandBuffer>(r[0],"command buffer");
-                        if(host.nvn_record_inline(cb)){invoke_nvn(i);return;}
+                        if(host.nvn_record_inline(cb)){invoke_nvn(*entry,cb);return;}
                     }catch(const std::exception& e){fail(e.what());return;}
                 }
                 pending_service=i;pending_nvn=true;event=Event::HostService;halt();return;
