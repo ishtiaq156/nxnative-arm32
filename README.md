@@ -6,13 +6,19 @@ Build macOS apps from your own 32-bit ARM Nintendo Switch game dumps. This proje
 
 | Game | Version | Platform | Status |
 | --- | --- | --- | --- |
-| New Super Mario Bros. U Deluxe | 1.0.2 | Apple silicon Mac | Gameplay tested |
+| [New Super Mario Bros. U Deluxe](dm/games/0100EA80032EA000/README.md) | 1.0.2 | Apple silicon Mac | Gameplay tested |
 
 New titles need validation of their CPU code, SDK calls, graphics, audio, input, and save behavior. macOS is the supported target for ARM32. Local co-op and LAN play have yet to be validated for the listed game.
 
-## Build an app
+## How to play
 
 The [ARM32 build guide](dm/tools/arm32/README.md) covers prerequisites, game extraction, CPU translation, shader compilation, and Mac app packaging. You will need your own dump and keys. Keep game data, translated CPU blocks, shaders, keys, saves, and app bundles outside this repository.
+
+Open the resulting Mac app and select Play in the settings launcher.
+
+## Community front ends
+
+NXNative lists [community front ends](https://github.com/seedds/nxnative#community-front-ends) for its standard build workflow. Use the ARM32 build guide to package a 32-bit title.
 
 ## Sync with NXNative
 

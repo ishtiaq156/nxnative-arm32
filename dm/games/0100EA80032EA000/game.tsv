@@ -1,0 +1,16 @@
+# New Super Mario Bros. U Deluxe 1.0.2, Nintendo SDK 4.4, Mac ARM32 host.
+name	New Super Mario Bros. U Deluxe
+title_id	0100EA80032EA000
+program_id	0100EA80032EA000
+modules	main sdk
+romfs_marker
+shader_groups
+shader_note	Local ARM32 build
+mem_reserve	0x100000000
+mem_alias	0
+mem_stack	0x800000
+app_pool	0xc0000000
+mem_used	0x2000000
+sys_resource	0
+build	v131072	1.0.2	main=aee6dccc06d9c05b42061e2019123a61	sdk=f0d9307b48e4e8f147a40e44a9cbc555
+shader_versions	v131072

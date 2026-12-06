@@ -112,7 +112,14 @@ def main():
     profile = work/'profile'/a.title_id.upper()
     profile.mkdir(parents=True, exist_ok=True)
     build = report['modules']
-    text = f'''# ARM32 runtime profile.
+    version_modules = {module: meta['build_id'] for module, meta in build.items()}
+    registered = REPO/'dm/games'/a.title_id.upper()
+    registered_build = {'display': display_version, **version_modules}
+    if (registered/'game.tsv').is_file() and registered_build in game.Game(registered).builds().values():
+        text = (registered/'game.tsv').read_text(encoding='utf-8')
+        profile_source = 'registered'
+    else:
+        text = f'''# ARM32 runtime profile.
 name\t{name}
 title_id\t{a.title_id.upper()}
 program_id\t{a.title_id.upper()}
@@ -126,9 +133,11 @@ mem_stack\t0x800000
 app_pool\t0xc0000000
 mem_used\t0x2000000
 sys_resource\t{sysres}
-build\tlocal\t{display_version}\t{chr(9).join(n+'='+m['build_id'] for n,m in build.items())}
+build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, ident in version_modules.items())}
 '''
+        profile_source = 'generated'
     write_changed(profile/'game.tsv', text.encode())
+    print(f'Using {profile_source} ARM32 profile: {profile}', flush=True)
     for table, content in pipeline.EMPTY_TABLES.items():
         if not (profile/table).exists(): (profile/table).write_text(content)
     if a.prepare_profile:
