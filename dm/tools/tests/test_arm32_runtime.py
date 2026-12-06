@@ -2335,6 +2335,13 @@ pop {{r4, pc}}''', mutate=data)
                 self.assertIn('returned r0=0x42', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_legacy_and_current_cpu_boost_use_native_policy(self):
+        for name in ('_ZN2nn6applet15SetCpuBoostModeEi', '_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE'):
+            with self.subTest(name=name):
+                r = self.callback_fixture(name, 'push {lr}\nmov r0, #1\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('authored CPU boost invoked', r.stderr)
+
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_two_scalar_service_arguments(self):
         r = self.callback_fixture('_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi', 'push {lr}\nmov r0, #7\nmov r1, #9\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}')

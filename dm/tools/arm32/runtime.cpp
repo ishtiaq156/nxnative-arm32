@@ -243,6 +243,9 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb",false,ServiceAdapter::Int1},
     {"_ZN2nn2oe28SetResumeNotificationEnabledEb",false,ServiceAdapter::Int1},
     {"_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE",false,ServiceAdapter::Int1},
+    // Legacy applet and newer oe APIs request the same CPU boost policy.
+    {"_ZN2nn6applet15SetCpuBoostModeEi",false,ServiceAdapter::Int1,"_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE"},
+    {"_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE",false,ServiceAdapter::Int1},
     {"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi",false,ServiceAdapter::Int2},
     {"_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE",true,ServiceAdapter::Int1},
     {"_ZN2nn2oe16EnableScreenShotEv",false},{"_ZN2nn2oe17DisableScreenShotEv",false},

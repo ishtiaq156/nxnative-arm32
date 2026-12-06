@@ -34,6 +34,7 @@ static uint32_t vibration_batch(const uint32_t* handles,const float* values,int 
 static uint32_t size_service(size_t* out){fprintf(stderr,"authored size service invoked\n");*out=getenv("ARM32_TEST_LARGE_SIZE")?0x100000000ull:0x1000;return 0;}
 static uint64_t wide_service(){return 0x123456789abcdef0ull;}
 static void scalar_service(uint32_t a,uint32_t b){fprintf(stderr,"authored scalar args %u/%u\n",a,b);}
+static void cpu_boost(uint32_t m){if(m!=1)throw std::runtime_error("CPU boost ABI mismatch");fprintf(stderr,"authored CPU boost invoked\n");}
 static void fs_priority(uint32_t p){if(p!=7)throw std::runtime_error("filesystem priority ABI mismatch");fprintf(stderr,"authored filesystem priority passed\n");}
 static uint32_t fs_access_log(uint32_t mask){if(mask!=7)throw std::runtime_error("access log mask ABI mismatch");return 0;}
 static uint32_t fs_uid(const void* uid){auto* p=static_cast<const uint8_t*>(uid);if(p[0]!=0x42 || p[15]!=0x77)throw std::runtime_error("filesystem UID ABI mismatch");return 0x42;}
@@ -285,6 +286,7 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi"))return reinterpret_cast<void*>(mouse_states);
     if(!strcmp(name,"_ZN2nn2fs22QueryMountRomCacheSizeEPm"))return reinterpret_cast<void*>(size_service);
     if(!strcmp(name,"_ZN2nn6applet23GetAppletResourceUserIdEv"))return reinterpret_cast<void*>(wide_service);
+    if(!strcmp(name,"_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE"))return reinterpret_cast<void*>(cpu_boost);
     if(!strcmp(name,"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi"))return reinterpret_cast<void*>(scalar_service);
     if(!strcmp(name,"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE"))return reinterpret_cast<void*>(fs_priority);
     if(!strcmp(name,"_ZN2nn2fs6detail18IsEnabledAccessLogEj"))return reinterpret_cast<void*>(fs_access_log);
