@@ -263,6 +263,19 @@ static int record_inline(const void* cb){
 }
 static void record_callback_set(void*,void (*cb)(void*,int,size_t,void*)){authored_record_cb=cb;}
 static void record_callback_data(void*,void* data){authored_record_data=data;}
+static void record_begin(void* cb){
+    if(!cb)throw std::runtime_error("record begin missing command buffer");
+    *static_cast<uint32_t*>(cb)=0x42454749;
+}
+static void record_control(void* cb,void* p,size_t size){
+    if(!cb || *static_cast<uint32_t*>(cb)!=0x42454749 || !p || size!=16)
+        throw std::runtime_error("record control ABI mismatch");
+    static_cast<uint32_t*>(p)[3]=0x1234;
+}
+static void record_finalize(void* cb){
+    if(!cb || *static_cast<uint32_t*>(cb)!=0x42454749)throw std::runtime_error("record finalize ABI mismatch");
+    fprintf(stderr,"authored record finalized\n");
+}
 static void record_texture(void* cb,int stage,int slot,uint64_t handle){
     if(!cb || cb!=authored_checked_record_buffer || stage!=1 || slot!=3 || handle!=0x123456789abcdef0ull)
         throw std::runtime_error("authored record ABI mismatch");
@@ -278,6 +291,9 @@ static void* nvn_bootstrap(const char* name){
     if(!strcmp(name,"nvnCommandBufferSetMemoryCallback"))return reinterpret_cast<void*>(record_callback_set);
     if(!strcmp(name,"nvnCommandBufferSetMemoryCallbackData"))return reinterpret_cast<void*>(record_callback_data);
     if(!strcmp(name,"nvnCommandBufferInitialize"))return reinterpret_cast<void*>(shader_program_init);
+    if(!strcmp(name,"nvnCommandBufferBeginRecording"))return reinterpret_cast<void*>(record_begin);
+    if(!strcmp(name,"nvnCommandBufferAddControlMemory"))return reinterpret_cast<void*>(record_control);
+    if(!strcmp(name,"nvnCommandBufferFinalize"))return reinterpret_cast<void*>(record_finalize);
     if(!strcmp(name,"nvnCommandBufferCopyBufferToTexture"))return reinterpret_cast<void*>(copy_b2t);
     if(!strcmp(name,"nvnCommandBufferCopyTextureToBuffer"))return reinterpret_cast<void*>(copy_t2b);
     if(!strcmp(name,"nvnProgramInitialize"))return reinterpret_cast<void*>(shader_program_init);

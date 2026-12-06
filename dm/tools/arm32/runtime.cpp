@@ -335,6 +335,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     const bool profile_buffer_map=getenv("DM_ARM32_BUFFER_MAP_PROFILE")!=nullptr;
     const bool cached_cpu_maps=getenv("DM_ARM32_CACHED_CPU_MAPS") && strcmp(getenv("DM_ARM32_CACHED_CPU_MAPS"),"0");
     const bool inline_nvn=!getenv("DM_ARM32_INLINE_NVN") || strcmp(getenv("DM_ARM32_INLINE_NVN"),"0");
+    const bool inline_lifecycle=getenv("DM_ARM32_INLINE_LIFECYCLE") && !strcmp(getenv("DM_ARM32_INLINE_LIFECYCLE"),"1");
     const bool inline_record=getenv("DM_ARM32_INLINE_RECORD") && strcmp(getenv("DM_ARM32_INLINE_RECORD"),"0");
     std::array<bool,std::size(ServiceBindings)> service_printed{};std::set<u32> svc_printed;
     struct NvnObject{std::string kind;std::vector<uint64_t> memory;};std::unordered_map<u32,NvnObject> nvn_objects;
@@ -893,6 +894,16 @@ public:
             if(name==n)return true;
         return false;
     }
+    static bool nvn_callback_free_lifecycle(std::string_view name){
+        // These native operations only initialize/retire CPU metadata or
+        // configure recording storage. Installing a callback does not call it.
+        // EndRecording, AddCommandMemory and arbitrary recording stay deferred.
+        for(auto n:{"nvnCommandBufferInitialize","nvnCommandBufferFinalize",
+            "nvnCommandBufferSetMemoryCallback","nvnCommandBufferSetMemoryCallbackData",
+            "nvnCommandBufferBeginRecording","nvnCommandBufferAddControlMemory"})
+            if(name==n)return true;
+        return false;
+    }
     u32 nvn_function(const std::string& name,void* function){
         std::lock_guard<GuestMemoryMutex> memory_lock(memory_mutex);std::lock_guard<std::recursive_mutex> lock(object_mutex);
         if(!function)return 0;
@@ -901,7 +912,7 @@ public:
         u32 index=nvn_functions.size();unsigned cpu_map=name=="nvnMemoryPoolMap"?1:name=="nvnBufferMap"?2:0;
         // BufferMap/MemoryPoolMap return existing CPU-accessible backing; neither
         // maps guest memory, synchronizes the GPU, or invokes guest callbacks.
-        nvn_functions.push_back({name,function,false,nvn_tag(name),nvn_inline_state(name)||(inline_buffer_map && cpu_map),cpu_map,index,nvn_single_record(name)});
+        nvn_functions.push_back({name,function,false,nvn_tag(name),nvn_inline_state(name)||(inline_buffer_map && cpu_map)||(inline_lifecycle && nvn_callback_free_lifecycle(name)),cpu_map,index,nvn_single_record(name)});
         if(cpu_map && profile_buffer_map)log("ARM32 CPU map name="+name+" trampoline="+hex(NvnCallBase+8*index)+" inline="+std::to_string(inline_buffer_map));
         u32 code[]={0xeffe0000u+index,0xe12fff1e};
         memcpy(regions.at(NvnCallBase)->data+8*index,code,8);

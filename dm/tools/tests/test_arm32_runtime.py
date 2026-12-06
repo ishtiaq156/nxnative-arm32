@@ -1362,6 +1362,69 @@ address_name: .asciz "nvnBufferGetAddress"
                 self.assertIn('returned r0=0x2a', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_callback_free_command_buffer_lifecycle(self):
+        for inline in ('0', '1'):
+            for retired in (False, True):
+                with self.subTest(inline=inline, retired=retired):
+                    tail = ('mov r0, r7\nblx r6\n' if retired else '')
+                    r = self.callback_fixture('nvnBootstrapLoader', """push {r4-r8,lr}
+sub sp, sp, #48
+movw r4, #0x1020
+movt r4, #0x800
+ldr r4, [r4]
+adr r0, init_name
+blx r4
+mov r5, r0
+add r7, sp, #16
+mov r0, r7
+mov r1, #0
+blx r5
+cmp r0, #1
+bne bad
+adr r0, begin_name
+blx r4
+mov r6, r0
+mov r0, r7
+cmp r7, r7
+blx r6
+bne bad
+adr r0, control_name
+blx r4
+mov r5, r0
+mov r0, r7
+add r1, sp, #24
+mov r2, #16
+blx r5
+ldr r0, [sp, #36]
+movw r1, #0x1234
+cmp r0, r1
+bne bad
+adr r0, final_name
+blx r4
+mov r5, r0
+mov r0, r7
+blx r5
+""" + tail + """mov r0, #42
+b done
+bad: mov r0, #0
+done:
+add sp, sp, #48
+pop {r4-r8,pc}
+init_name: .asciz "nvnCommandBufferInitialize"
+begin_name: .asciz "nvnCommandBufferBeginRecording"
+control_name: .asciz "nvnCommandBufferAddControlMemory"
+final_name: .asciz "nvnCommandBufferFinalize"
+.align 2""", env=dict(os.environ, DM_ARM32_INLINE_LIFECYCLE=inline,
+                    DM_ARM32_CORE_EXECUTOR='1', DM_ARM32_DIRECT_MEMORY='1'), extended=True)
+                    self.assertIn('authored record finalized', r.stderr)
+                    if retired:
+                        self.assertNotEqual(r.returncode, 0, r.stderr)
+                        self.assertIn('NVN object not initialized', r.stderr)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_inline_nvn_record_guard_preserves_guest_callback_fallback(self):
         r = self.callback_fixture('nvnBootstrapLoader', """push {r4-r8,lr}
 sub sp, sp, #48
@@ -1429,7 +1492,7 @@ callback:
 str r2, [r3]
 bx lr
 """, env=dict(os.environ, DM_ARM32_INLINE_RECORD='1', DM_ARM32_CORE_EXECUTOR='1',
-                 DM_ARM32_DIRECT_MEMORY='1', ARM32_TEST_INLINE_RECORD='1'), extended=True, extra_seeds=(0x300,))
+                 DM_ARM32_DIRECT_MEMORY='1', DM_ARM32_INLINE_LIFECYCLE='1', ARM32_TEST_INLINE_RECORD='1'), extended=True, extra_seeds=(0x300,))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('authored record 1 complete', r.stderr)
         self.assertIn('authored record 2 complete', r.stderr)
