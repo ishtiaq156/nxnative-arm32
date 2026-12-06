@@ -1750,6 +1750,62 @@ broken: udf #0''')
         self.assertEqual(r.stderr.count('linked '), 3, r.stderr)
         self.assertIn('virtual CPU=1', r.stderr)
 
+    def test_time_posix_and_calendar_guest_layouts(self):
+        r = self.callback_fixture(['_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE',
+                                   '_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE',
+                                   '_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE'], '''push {r4-r6, lr}
+sub sp, sp, #64
+movw r4, #0x820
+movt r4, #0x800
+mov r0, sp
+ldr ip, [r4]
+blx ip
+mov r0, #0x77
+str r0, [sp, #16]
+str r0, [sp, #44]
+add r0, sp, #8
+add r1, sp, #20
+mov r2, sp
+ldr ip, [r4, #4]
+blx ip
+cmp r0, #0
+bne bad
+ldrb r0, [sp, #15]
+cmp r0, #0x42
+bne bad
+ldrb r0, [sp, #43]
+cmp r0, #0x43
+bne bad
+ldr r0, [sp, #16]
+cmp r0, #0x77
+bne bad
+ldr r0, [sp, #44]
+cmp r0, #0x77
+bne bad
+mov r0, #0
+mov r1, #0
+mov r2, sp
+ldr ip, [r4, #4]
+blx ip
+cmp r0, #0
+bne bad
+add r0, sp, #48
+mov r1, sp
+ldr ip, [r4, #8]
+blx ip
+ldr r0, [sp, #48]
+ldr r1, [sp, #52]
+eor r0, r0, r1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #64
+pop {r4-r6, pc}''')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x444444cc', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_language_comparison_adapts_both_reference_orders(self):
         for reverse, name in ((False, '_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE'),
                               (True, '_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE')):

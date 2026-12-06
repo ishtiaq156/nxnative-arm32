@@ -70,7 +70,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -104,6 +104,12 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5prepo10PlayReport4SaveEv",true,ServiceAdapter::Self},
     {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE",true,ServiceAdapter::SelfUid},
     {"_ZN2nn2oe18GetDesiredLanguageEv",false,ServiceAdapter::Struct8Result0},
+    {"_ZN2nn4time10InitializeEv",true},
+    {"_ZN2nn4time8FinalizeEv",true},
+    {"_ZN2nn4time13IsInitializedEv",true},
+    {"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE",true,ServiceAdapter::TimePosixOut},
+    {"_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE",true,ServiceAdapter::TimeCalendar},
+    {"_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE",false,ServiceAdapter::TimeCalendarUtc},
     {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE",false,ServiceAdapter::Struct8Result1},
     {"_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE",true,ServiceAdapter::LanguageCompare},
     {"_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE",true,ServiceAdapter::LanguageCompareReverse},
@@ -952,6 +958,17 @@ public:
                     }else if(config)r[0]=guest_call_at(original_export(binding.name),{args[0],temporary,args[2],args[3]});
                     else r[0]=guest_call_at(original_export(binding.name),{temporary,0,0,0});
                     r[13]=saved_sp;if(opening && !r[0])audio_start(args[0]);break;
+                }
+                case ServiceAdapter::TimePosixOut:
+                    r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],8,true));break;
+                case ServiceAdapter::TimeCalendar:{
+                    auto* cal=r[0]?pointer(r[0],8,true):nullptr;auto* info=r[1]?pointer(r[1],24,true):nullptr;
+                    r[0]=reinterpret_cast<u32(*)(void*,void*,const void*)>(fn)(cal,info,pointer(r[2],8,false));break;
+                }
+                case ServiceAdapter::TimeCalendarUtc:{
+                    // CalendarTime is an eight-byte aggregate returned through hidden r0 on AAPCS32.
+                    u32 out=r[0];pointer(out,8,true);
+                    u64 value=reinterpret_cast<u64(*)(const void*)>(fn)(pointer(r[1],8,false));write<u64>(out,value);break;
                 }
                 case ServiceAdapter::LanguageCompare:case ServiceAdapter::LanguageCompareReverse:{
                     bool reverse=binding.adapter==ServiceAdapter::LanguageCompareReverse;

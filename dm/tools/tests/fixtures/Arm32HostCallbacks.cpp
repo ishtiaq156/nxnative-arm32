@@ -48,6 +48,9 @@ static uint32_t system_data_mount(const char* name,uint64_t id,unsigned char* ca
 }
 static uint64_t language_service(){return 0x53552d6e65ull;}
 static uint64_t language_make(uint32_t language){return 0x1122334400000000ull|language;}
+static uint32_t time_posix(void* out){uint64_t t=0x123456789abcdef0ull;memcpy(out,&t,8);return 0;}
+static uint32_t time_calendar(void* cal,void* info,const void* pt){uint64_t t;memcpy(&t,pt,8);if(t!=0x123456789abcdef0ull)throw std::runtime_error("calendar POSIX time ABI mismatch");if(cal)memset(cal,0x42,8);if(info)memset(info,0x43,24);return 0;}
+static uint64_t time_calendar_utc(const void* pt){uint64_t t;memcpy(&t,pt,8);if(t!=0x123456789abcdef0ull)throw std::runtime_error("UTC calendar POSIX time ABI mismatch");return 0x1122334455667788ull;}
 static uint32_t language_compare(const void* lang,const void* code){return *static_cast<const uint32_t*>(lang)==1 && !memcmp(code,"en-US\0\0\0",8);}
 static uint32_t language_compare_reverse(const void* code,const void* lang){return language_compare(lang,code);}
 static constexpr uint64_t native_file=0x4000000000001230ull;
@@ -210,6 +213,9 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm"))return reinterpret_cast<void*>(system_data_mount);
     if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
     if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
+    if(!strcmp(name,"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_posix);
+    if(!strcmp(name,"_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_calendar);
+    if(!strcmp(name,"_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_calendar_utc);
     if(!strcmp(name,"_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE"))return reinterpret_cast<void*>(language_compare);
     if(!strcmp(name,"_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE"))return reinterpret_cast<void*>(language_compare_reverse);
     if(!strcmp(name,"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci"))return reinterpret_cast<void*>(file_open);
