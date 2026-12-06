@@ -37,6 +37,27 @@ static void scalar_service(uint32_t a,uint32_t b){fprintf(stderr,"authored scala
 static void cpu_boost(uint32_t m){if(m!=1)throw std::runtime_error("CPU boost ABI mismatch");fprintf(stderr,"authored CPU boost invoked\n");}
 static void fs_priority(uint32_t p){if(p!=7)throw std::runtime_error("filesystem priority ABI mismatch");fprintf(stderr,"authored filesystem priority passed\n");}
 static uint32_t fs_access_log(uint32_t mask){if(mask!=7)throw std::runtime_error("access log mask ABI mismatch");return 0;}
+static constexpr uint64_t authored_dir_handle=0x123456789abcdef0ull;
+static uint32_t directory_open(uint64_t* out,const char* path,int mode){
+    if(strcmp(path,"rom:/test") || mode!=3)throw std::runtime_error("directory open ABI mismatch");
+    *out=authored_dir_handle;return 0;
+}
+static uint32_t directory_count(int64_t* out,uint64_t h){
+    if(h!=authored_dir_handle)throw std::runtime_error("directory count handle mismatch");
+    *out=2;return 0;
+}
+static uint32_t directory_read(int64_t* out,void* entries,uint64_t h,int64_t max){
+    if(h!=authored_dir_handle || max!=2)throw std::runtime_error("directory read ABI mismatch");
+    auto* p=static_cast<uint8_t*>(entries);memset(p,0,0x620);
+    memcpy(p,"first",6);p[0x304]=1;
+    uint64_t size=0x123456789ull;memcpy(p+0x308,&size,8);
+    memcpy(p+0x310,"second",7);p[0x310+0x304]=0;
+    *out=2;return 0;
+}
+static void directory_close(uint64_t h){
+    if(h!=authored_dir_handle)throw std::runtime_error("directory close handle mismatch");
+    fprintf(stderr,"authored directory closed\n");
+}
 static uint32_t fs_uid(const void* uid){auto* p=static_cast<const uint8_t*>(uid);if(p[0]!=0x42 || p[15]!=0x77)throw std::runtime_error("filesystem UID ABI mismatch");return 0x42;}
 static uint32_t account_try(void* out){uint64_t h[3]={0x1122334455667788ull,0x8877665544332211ull,0x5553455200000001ull};memcpy(out,h,sizeof h);return 1;}
 static uint32_t account_get_uid(void* out,const void* handle){memcpy(out,handle,16);return 0;}
@@ -306,6 +327,10 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi"))return reinterpret_cast<void*>(scalar_service);
     if(!strcmp(name,"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE"))return reinterpret_cast<void*>(fs_priority);
     if(!strcmp(name,"_ZN2nn2fs6detail18IsEnabledAccessLogEj"))return reinterpret_cast<void*>(fs_access_log);
+    if(!strcmp(name,"_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci"))return reinterpret_cast<void*>(directory_open);
+    if(!strcmp(name,"_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE"))return reinterpret_cast<void*>(directory_count);
+    if(!strcmp(name,"_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl"))return reinterpret_cast<void*>(directory_read);
+    if(!strcmp(name,"_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE"))return reinterpret_cast<void*>(directory_close);
     if(!strcmp(name,"_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE") || !strcmp(name,"_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE"))return reinterpret_cast<void*>(fs_uid);
     if(!strcmp(name,"_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE"))return reinterpret_cast<void*>(account_try);
     if(!strcmp(name,"_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE"))return reinterpret_cast<void*>(account_get_uid);

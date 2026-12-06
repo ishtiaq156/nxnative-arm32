@@ -2447,6 +2447,98 @@ pop {r4, pc}''')
         self.assertIn('returned r0=0x0', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_directory_handles_and_wide_counts_preserve_entry_layout(self):
+        def data(image):
+            image[0x1100:0x110a] = b'rom:/test\0'
+        names = [
+            '_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci',
+            '_ZN2nn2fs22GetDirectoryEntryCountEPxNS0_15DirectoryHandleE',
+            '_ZN2nn2fs13ReadDirectoryEPxPNS0_14DirectoryEntryENS0_15DirectoryHandleEx',
+            '_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE',
+        ]
+        r = self.callback_fixture(names, '''push {r4-r8, lr}
+sub sp, sp, #0x650
+movw r4, #0x1020
+movt r4, #0x800
+mov r8, #0x55
+str r8, [sp, #4]
+mov r0, sp
+movw r1, #0x1100
+movt r1, #0x800
+mov r2, #3
+ldr ip, [r4]
+blx ip
+cmp r0, #0
+bne bad
+ldr r5, [sp]
+ldr r0, [sp, #4]
+cmp r0, r8
+bne bad
+add r0, sp, #8
+mov r1, r5
+ldr ip, [r4, #4]
+blx ip
+cmp r0, #0
+bne bad
+ldrd r6, r7, [sp, #8]
+cmp r6, #2
+cmpeq r7, #0
+bne bad
+add r6, sp, #16
+str r8, [r6, #0x620]
+add r0, sp, #8
+mov r1, r6
+mov r2, r5
+mov r3, #0xff
+sub sp, sp, #8
+mov r7, #2
+str r7, [sp]
+mov r7, #0
+str r7, [sp, #4]
+ldr ip, [r4, #8]
+blx ip
+add sp, sp, #8
+cmp r0, #0
+bne bad
+ldrd r0, r1, [sp, #8]
+cmp r0, #2
+cmpeq r1, #0
+bne bad
+ldrb r0, [r6]
+cmp r0, #102
+bne bad
+ldrb r0, [r6, #0x304]
+cmp r0, #1
+bne bad
+ldr r0, [r6, #0x308]
+movw r1, #0x6789
+movt r1, #0x2345
+cmp r0, r1
+bne bad
+ldr r0, [r6, #0x30c]
+cmp r0, #1
+bne bad
+ldrb r0, [r6, #0x310]
+cmp r0, #115
+bne bad
+ldr r0, [r6, #0x620]
+cmp r0, r8
+bne bad
+mov r0, r5
+ldr ip, [r4, #12]
+blx ip
+mov r0, #42
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #0x650
+pop {r4-r8, pc}''', mutate=data, extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+        self.assertIn('authored directory closed', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_save_data_application_id_alignment_and_uid(self):
         def data(image):
             image[0x900:0x905] = b'save\0'

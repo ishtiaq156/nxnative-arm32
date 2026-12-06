@@ -72,7 +72,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -278,6 +278,10 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2fs9FlushFileENS0_10FileHandleE",true,ServiceAdapter::FileFlush},
     {"_ZN2nn2fs10DeleteFileEPKc",true,ServiceAdapter::String1},
     {"_ZN2nn2fs15CreateDirectoryEPKc",true,ServiceAdapter::String1},
+    {"_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci",true,ServiceAdapter::DirectoryOpen},
+    {"_ZN2nn2fs13ReadDirectoryEPxPNS0_14DirectoryEntryENS0_15DirectoryHandleEx",true,ServiceAdapter::DirectoryRead,"_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl"},
+    {"_ZN2nn2fs22GetDirectoryEntryCountEPxNS0_15DirectoryHandleE",true,ServiceAdapter::DirectoryCount,"_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE"},
+    {"_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE",false,ServiceAdapter::DirectoryClose},
     {"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc",true,ServiceAdapter::EntryType},
     {"_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE",true,ServiceAdapter::StringUid},
     {"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE",false,ServiceAdapter::Int1},
@@ -300,7 +304,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     struct StackAlias{u32 source,size;};std::map<u32,StackAlias> stack_aliases;
     struct NativeObject{void* pointer;std::string kind;};
     std::map<u32,NativeObject> native_objects;u32 next_object=ObjectTokenBase+16;
-    std::map<u32,u64> file_handles;
+    std::map<u32,u64> file_handles,directory_handles;
     std::map<u32,std::array<u64,3>> user_handles;
     std::vector<Module> modules;
     std::unordered_map<std::string,u32> globals;
@@ -1249,6 +1253,33 @@ public:
                         else{u32 out=r[0];pointer(out,4,true);size_t count=0;
                             u32 rc=reinterpret_cast<u32(*)(size_t*,u64,int64_t,void*,size_t)>(fn)(&count,handle,offset,data,size);
                             if(!rc){if(count>size)throw std::runtime_error("native file read exceeds guest buffer");write<u32>(out,count);}r[0]=rc;}
+                    }break;
+                }
+                case ServiceAdapter::DirectoryOpen:{
+                    u32 out=r[0];pointer(out,4,true);auto path=string(r[1]);u64 handle=0;
+                    u32 rc=reinterpret_cast<u32(*)(u64*,const char*,int)>(fn)(&handle,path.c_str(),r[2]);
+                    if(!rc){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
+                        token=next_object;next_object+=16;directory_handles.emplace(token,handle);}write<u32>(out,token);}
+                    r[0]=rc;break;
+                }
+                case ServiceAdapter::DirectoryRead:case ServiceAdapter::DirectoryCount:case ServiceAdapter::DirectoryClose:{
+                    bool close=binding.adapter==ServiceAdapter::DirectoryClose;
+                    bool count=binding.adapter==ServiceAdapter::DirectoryCount;
+                    u32 token=r[close?0:count?1:2];u64 handle=0;
+                    if(close && !token)break;
+                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=directory_handles.find(token);
+                        if(it==directory_handles.end())throw std::runtime_error("invalid ARM32 directory handle "+hex(token));handle=it->second;}
+                    if(close){reinterpret_cast<void(*)(u64)>(fn)(handle);std::lock_guard<std::recursive_mutex> lock(object_mutex);directory_handles.erase(token);}
+                    else if(count){auto* out=pointer(r[0],8,true);r[0]=reinterpret_cast<u32(*)(void*,u64)>(fn)(out,handle);}
+                    else{
+                        // DirectoryEntry has the same 0x310-byte ABI on A32 and A64;
+                        // the signed 64-bit maximum is aligned to the stack after r2.
+                        constexpr size_t EntrySize=0x310;
+                        int64_t max=std::bit_cast<int64_t>(u64(read<u32>(r[13]))|(u64(read<u32>(r[13]+4))<<32));
+                        if(max<0 || u64(max)>UINT32_MAX/EntrySize)throw std::runtime_error("invalid ARM32 directory entry count");
+                        auto* out=pointer(r[0],8,true);auto* entries=pointer(r[1],size_t(max)*EntrySize,true);
+                        r[0]=reinterpret_cast<u32(*)(void*,void*,u64,int64_t)>(fn)(out,entries,handle,max);
                     }break;
                 }
                 case ServiceAdapter::EntryType:{
