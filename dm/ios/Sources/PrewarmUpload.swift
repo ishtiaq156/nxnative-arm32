@@ -327,7 +327,13 @@ enum PrewarmManifestUpdate {
 
     static var sourceURL: URL? {
         guard let title = titleID else { return nil }
-        return URL(string: "https://\(host)/seedds/nxnative/main/dm/games/\(title)/pso_manifest.tsv.gz")
+        let arm32 = Bundle.main.object(forInfoDictionaryKey: "DMArm32") as? Bool == true
+        return sourceURL(titleID: title, arm32: arm32)
+    }
+
+    static func sourceURL(titleID: String, arm32: Bool) -> URL? {
+        let repo = arm32 ? "ishtiaq156/nxnative-arm32" : "seedds/nxnative"
+        return URL(string: "https://\(host)/\(repo)/main/dm/games/\(titleID)/pso_manifest.tsv.gz")
     }
 
     static var destinationFile: URL? {

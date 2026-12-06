@@ -247,6 +247,10 @@ private func gzipTest(_ text: String) -> Data {
         expect(SaveCheck.effectiveFolder(defaults: d) == "/tmp/env-cloud" && SaveSyncReport.syncEnabled(SaveCheck.effectiveFolder(defaults: d)), "DM_SAVE_SYNC path overrides saved folder")
         unsetenv("DM_SAVE_SYNC"); d.removeObject(forKey: "cloudSaves.folder")
         // PrewarmManifestUpdate: gzip inflation, strict row validation, ETag conditional fetch, and atomic preservation on errors
+        expect(PrewarmManifestUpdate.sourceURL(titleID: "0100EA80032EA000", arm32: true)?.path ==
+               "/ishtiaq156/nxnative-arm32/main/dm/games/0100EA80032EA000/pso_manifest.tsv.gz", "ARM32 downloads use the downstream repository")
+        expect(PrewarmManifestUpdate.sourceURL(titleID: "010015100B514000", arm32: false)?.path ==
+               "/seedds/nxnative/main/dm/games/010015100B514000/pso_manifest.tsv.gz", "standard builds keep the upstream download source")
         let sample = "# Pok\u{00e9}mon \u{2014} header\nS\t0123456789abcdef_b\t0\nS\t0123456789abcdef_bgv\t0\nG\t0123456789abcdef\tfedcba9876543210\nC\t0123456789abcdef_b\nR\t" + String(repeating: "0a", count: 512) + "\nM\t-\t" + String(repeating: "1b", count: 512) + "\n"
         let gz = gzipTest(sample)
         let multi = gzipTest("# part 1\nC\t0123456789abcdef_b\n") + gzipTest("R\t00ff\n")
