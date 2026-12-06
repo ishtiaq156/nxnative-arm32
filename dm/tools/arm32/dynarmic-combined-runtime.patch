@@ -1,0 +1,512 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bbdf925..64eb317 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -21,7 +21,7 @@
+ namespace Dynarmic::Backend::Arm64 {
+ 
+ template<auto mfp, typename T>
+-static void* EmitCallTrampoline(oaknut::CodeGenerator& code, T* this_) {
++static void* EmitCallTrampoline(oaknut::CodeGenerator& code, T* this_, const void* direct_pages = nullptr, size_t bytes = 0, bool writing = false) {
+     using namespace oaknut::util;
+ 
+     const auto info = Devirtualize<mfp>(this_);
+@@ -29,6 +29,41 @@ static void* EmitCallTrampoline(oaknut::CodeGenerator& code, T* this_) {
+     oaknut::Label l_addr, l_this;
+ 
+     void* target = code.xptr<void*>();
++    if (direct_pages) {
++        oaknut::Label fallback, table;
++        // X1 is the guest address; X2 holds write data. Only ABI scratch/output
++        // registers are changed. These instructions leave guest NZCV untouched.
++        if (writing) {
++            code.LDR(Wscratch0, Xhalt);
++            code.CBNZ(Wscratch0, fallback); // retain the host's post-fault policy
++        }
++        if (bytes > 1) {
++            code.AND(W0, W1, bytes - 1);
++            code.CBNZ(W0, fallback); // also excludes every cross-page access
++        }
++        code.LDR(Xscratch0, table);
++        code.LSR(W0, W1, 12);
++        code.LDR(Xscratch0, Xscratch0, X0, LSL, 3);
++        code.CBZ(Xscratch0, fallback);
++        code.AND(W0, W1, 4095);
++        code.ADD(Xscratch0, Xscratch0, X0);
++        if (writing) {
++            if (bytes == 1) code.STRB(W2, Xscratch0);
++            else if (bytes == 2) code.STRH(W2, Xscratch0);
++            else if (bytes == 4) code.STR(W2, Xscratch0);
++            else code.STR(X2, Xscratch0);
++        } else {
++            if (bytes == 1) code.LDRB(W0, Xscratch0);
++            else if (bytes == 2) code.LDRH(W0, Xscratch0);
++            else if (bytes == 4) code.LDR(W0, Xscratch0);
++            else code.LDR(X0, Xscratch0);
++        }
++        code.RET();
++        code.align(8);
++        code.l(table);
++        code.dx(mcl::bit_cast<u64>(direct_pages));
++        code.l(fallback);
++    }
+     code.LDR(X0, l_this);
+     code.LDR(Xscratch0, l_addr);
+     code.BR(Xscratch0);
+@@ -156,13 +191,13 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+ }
+ 
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+-        : AddressSpace(conf.code_cache_size)
++        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer.has_value())
+         , conf(conf) {
+     EmitPrelude();
+ }
+ 
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.coprocessor_mask});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+@@ -190,10 +225,10 @@ void A32AddressSpace::EmitPrelude() {
+ 
+     UnprotectCodeMemory();
+ 
+-    prelude_info.read_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+-    prelude_info.read_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+-    prelude_info.read_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+-    prelude_info.read_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
++    prelude_info.read_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks, conf.callback_read_pages, 1, false);
++    prelude_info.read_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks, conf.callback_read_pages, 2, false);
++    prelude_info.read_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks, conf.callback_read_pages, 4, false);
++    prelude_info.read_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks, conf.callback_read_pages, 8, false);
+     prelude_info.wrapped_read_memory_8 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks);
+     prelude_info.wrapped_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks);
+     prelude_info.wrapped_read_memory_32 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
+@@ -202,10 +237,10 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead16, u16>(code, conf);
+     prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead32, u32>(code, conf);
+     prelude_info.exclusive_read_memory_64 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead64, u64>(code, conf);
+-    prelude_info.write_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+-    prelude_info.write_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+-    prelude_info.write_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+-    prelude_info.write_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
++    prelude_info.write_memory_8 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks, conf.callback_write_pages, 1, true);
++    prelude_info.write_memory_16 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks, conf.callback_write_pages, 2, true);
++    prelude_info.write_memory_32 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks, conf.callback_write_pages, 4, true);
++    prelude_info.write_memory_64 = EmitCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks, conf.callback_write_pages, 8, true);
+     prelude_info.wrapped_write_memory_8 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks);
+     prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+     prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+@@ -214,6 +249,7 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+     prelude_info.exclusive_write_memory_64 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive64, u64>(code, conf);
++    prelude_info.get_cntpct = EmitCallTrampoline<&A32::UserCallbacks::GetCNTPCT>(code, conf.callbacks);
+     prelude_info.call_svc = EmitCallTrampoline<&A32::UserCallbacks::CallSVC>(code, conf.callbacks);
+     prelude_info.exception_raised = EmitCallTrampoline<&A32::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
+     prelude_info.isb_raised = EmitCallTrampoline<&A32::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index 6b38c41..b06a3c4 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <memory>
+ #include <mutex>
++#include <stdexcept>
+ 
+ #include <boost/icl/interval_set.hpp>
+ #include <mcl/assert.hpp>
+@@ -126,6 +127,20 @@ struct Jit::Impl final {
+         ASSERT_FALSE("Unimplemented");
+     }
+ 
++    void ImportBlock(const OfflineBlock& block) {
++        if (jit_interface->is_executing) throw std::logic_error("Cannot import while executing");
++        EmittedBlockInfo info{};
++        for (auto rel : block.relocations) info.relocations.push_back({rel.offset, static_cast<LinkTarget>(rel.target)});
++        for (const auto& link : block.links)
++            for (auto rel : link.relocations)
++                info.block_relocations[IR::LocationDescriptor{link.descriptor}].push_back({rel.offset, static_cast<BlockRelocationType>(rel.type)});
++        current_address_space.ImportBlock(IR::LocationDescriptor{block.descriptor}, IR::LocationDescriptor{block.end_descriptor},
++                                         block.code.data(), block.code.size(), std::move(info));
++    }
++    void SetThreadRegisters(u32 rw, u32 ro) { current_state.tpidrurw = rw; current_state.tpidruro = ro; }
++    size_t CachedBlockCount() const { return current_address_space.CachedBlockCount(); }
++    std::array<u32,2> ThreadRegisters() const { return {current_state.tpidrurw,current_state.tpidruro}; }
++
+ private:
+     void PerformRequestedCacheInvalidation(HaltReason hr) {
+         if (Has(hr, HaltReason::CacheInvalidation)) {
+@@ -176,6 +191,11 @@ HaltReason Jit::Step() {
+     return impl->Step();
+ }
+ 
++void Jit::ImportBlock(const OfflineBlock& block) { impl->ImportBlock(block); }
++void Jit::SetThreadRegisters(u32 rw, u32 ro) { impl->SetThreadRegisters(rw, ro); }
++size_t Jit::CachedBlockCount() const { return impl->CachedBlockCount(); }
++std::array<u32,2> Jit::ThreadRegisters() const { return impl->ThreadRegisters(); }
++
+ void Jit::ClearCache() {
+     impl->ClearCache();
+ }
+diff --git a/src/dynarmic/backend/arm64/a32_jitstate.h b/src/dynarmic/backend/arm64/a32_jitstate.h
+index 978bf84..9dffc30 100644
+--- a/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -31,6 +31,11 @@ struct A32JitState {
+ 
+     u32 exclusive_state = 0;
+ 
++    // Guest CP15 thread registers belong to each A32 CPU context. Keeping them
++    // here avoids embedding host TLS pointers into offline-compiled blocks.
++    u32 tpidrurw = 0;
++    u32 tpidruro = 0;
++
+     u32 Cpsr() const;
+     void SetCpsr(u32 cpsr);
+ 
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae77..3d3c016 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <cstdio>
++#include <cstring>
++#include <stdexcept>
+ 
+ #include <mcl/bit_cast.hpp>
+ 
+@@ -20,17 +22,22 @@
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
+-AddressSpace::AddressSpace(size_t code_cache_size)
++AddressSpace::AddressSpace(size_t code_cache_size, bool enable_fastmem)
+         : code_cache_size(code_cache_size)
+         , mem(code_cache_size)
+         , code(mem.ptr(), mem.ptr())
+         , fastmem_manager(exception_handler) {
+     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
+ 
+-    exception_handler.Register(mem, code_cache_size);
+-    exception_handler.SetFastmemCallback([this](u64 host_pc) {
+-        return FastmemCallback(host_pc);
+-    });
++    // Callback-only memory accesses fault in the embedding host, not generated
++    // fastmem instructions. Leave its existing fault handling in place instead
++    // of intercepting every write-protection fault through a Mach server.
++    if (enable_fastmem) {
++        exception_handler.Register(mem, code_cache_size);
++        exception_handler.SetFastmemCallback([this](u64 host_pc) {
++            return FastmemCallback(host_pc);
++        });
++    }
+ }
+ 
+ AddressSpace::~AddressSpace() = default;
+@@ -131,6 +138,34 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     return block_info;
+ }
+ 
++void AddressSpace::ImportBlock(IR::LocationDescriptor descriptor, IR::LocationDescriptor end,
++                               const void* bytes, size_t size, EmittedBlockInfo info) {
++    if (!size || (size & 3) || size + 1024 * 1024 > GetRemainingSize() || Get(descriptor))
++        throw std::invalid_argument("Invalid, duplicate or oversized offline block");
++    for (const auto& rel : info.relocations)
++        if (rel.code_offset < 0 || (rel.code_offset & 3) || size_t(rel.code_offset) + 4 > size ||
++            rel.target > LinkTarget::GetTicksRemaining)
++            throw std::invalid_argument("Invalid offline runtime relocation");
++    for (const auto& [target, list] : info.block_relocations)
++        for (const auto& rel : list) {
++            const size_t width = rel.type == BlockRelocationType::MoveToScratch1 ? 8 : 4;
++            if (rel.code_offset < 0 || (rel.code_offset & 3) || size_t(rel.code_offset) + width > size ||
++                rel.type > BlockRelocationType::MoveToScratch1)
++                throw std::invalid_argument("Invalid offline block relocation");
++        }
++    UnprotectCodeMemory();
++    info.entry_point = code.xptr<std::byte*>(); info.size = size;
++    std::memcpy(info.entry_point, bytes, size); code.set_offset(code.offset() + size);
++    block_entries.emplace(descriptor, info.entry_point);
++    reverse_block_entries.emplace(info.entry_point, descriptor);
++    block_infos.emplace(info.entry_point, info);
++    Link(info); RelinkForDescriptor(descriptor, info.entry_point);
++    mem.invalidate(reinterpret_cast<u32*>(info.entry_point), size);
++    ProtectCodeMemory();
++    IR::Block block{descriptor}; block.SetEndLocation(end);
++    RegisterNewBasicBlock(block, info);
++}
++
+ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+     using namespace oaknut;
+     using namespace oaknut::util;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566b..86ea29f 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -24,7 +24,7 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ class AddressSpace {
+ public:
+-    explicit AddressSpace(size_t code_cache_size);
++    explicit AddressSpace(size_t code_cache_size, bool enable_fastmem = true);
+     virtual ~AddressSpace();
+ 
+     virtual IR::Block GenerateIR(IR::LocationDescriptor) const = 0;
+@@ -42,6 +42,10 @@ public:
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+ 
+     void ClearCache();
++    void ImportBlock(IR::LocationDescriptor descriptor, IR::LocationDescriptor end,
++                     const void* bytes, size_t size, EmittedBlockInfo info);
++    size_t CachedBlockCount() const { return block_entries.size(); }
++
+ 
+     void DumpDisassembly() const;
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+index 5115fbb..92d7b77 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+@@ -10,6 +10,7 @@
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
++#include "dynarmic/backend/arm64/stack_layout.h"
+ #include "dynarmic/interface/A32/coprocessor.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/microinstruction.h"
+@@ -75,6 +76,14 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
+     const auto CRm = static_cast<A32::CoprocReg>(coproc_info[4]);
+     const auto opc2 = static_cast<unsigned>(coproc_info[5]);
+ 
++    // TPIDRURW is writable in user mode; TPIDRURO is read-only there.
++    if (coproc_num == 15 && !two && opc1 == 0 && CRn == A32::CoprocReg::C13 && CRm == A32::CoprocReg::C0 && opc2 == 2) {
++        auto value = ctx.reg_alloc.ReadW(args[1]);
++        RegAlloc::Realize(value);
++        code.STR(value, Xstate, offsetof(A32JitState, tpidrurw));
++        return;
++    }
++
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+         EmitCoprocessorException();
+@@ -161,6 +170,14 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
+     const auto CRm = static_cast<A32::CoprocReg>(coproc_info[4]);
+     const auto opc2 = static_cast<unsigned>(coproc_info[5]);
+ 
++    // ARM user-mode TPIDRURW / TPIDRURO, not a host-process address.
++    if (coproc_num == 15 && !two && opc1 == 0 && CRn == A32::CoprocReg::C13 && CRm == A32::CoprocReg::C0 && (opc2 == 2 || opc2 == 3)) {
++        auto value = ctx.reg_alloc.WriteW(inst);
++        RegAlloc::Realize(value);
++        code.LDR(value, Xstate, opc2 == 2 ? offsetof(A32JitState, tpidrurw) : offsetof(A32JitState, tpidruro));
++        return;
++    }
++
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+         EmitCoprocessorException();
+@@ -200,6 +217,23 @@ void EmitIR<IR::Opcode::A32CoprocGetTwoWords>(oaknut::CodeGenerator& code, EmitC
+     const unsigned opc = coproc_info[2];
+     const auto CRm = static_cast<A32::CoprocReg>(coproc_info[3]);
+ 
++    // MRRC p15, 0, Rt, Rt2, c14 reads the architectural physical counter.
++    // Reuse the symbolic host-counter linkage, keeping offline code relocatable.
++    if (coproc_num == 15 && !two && opc == 0 && CRm == A32::CoprocReg::C14) {
++        ctx.reg_alloc.PrepareForCall();
++        if (!ctx.conf.wall_clock_cntpct && ctx.conf.enable_cycle_counting) {
++            code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
++            code.SUB(X1, X1, Xticks);
++            EmitRelocation(code, ctx, LinkTarget::AddTicks);
++            EmitRelocation(code, ctx, LinkTarget::GetTicksRemaining);
++            code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
++            code.MOV(Xticks, X0);
++        }
++        EmitRelocation(code, ctx, LinkTarget::GetCNTPCT);
++        ctx.reg_alloc.DefineAsRegister(inst, X0);
++        return;
++    }
++
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+         EmitCoprocessorException();
+diff --git a/src/dynarmic/frontend/A32/translate/a32_translate.h b/src/dynarmic/frontend/A32/translate/a32_translate.h
+index 0f2c3a1..e25c271 100644
+--- a/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -29,6 +29,10 @@ struct TranslationOptions {
+     /// If this is false, we treat the instruction as a NOP.
+     /// If this is true, we emit an ExceptionRaised instruction.
+     bool hook_hint_instructions = true;
++
++    // Absent coprocessors raise an architectural undefined-instruction fault.
++    // Default preserves clients that provide arbitrary coprocessor callbacks.
++    u16 coprocessor_mask = 0xffff;
+ };
+ 
+ /**
+diff --git a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+index 29748a6..a725bd0 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+@@ -16,6 +16,9 @@ bool TranslatorVisitor::arm_CDP(Cond cond, size_t opc1, CoprocReg CRn, CoprocReg
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         ir.CoprocInternalOperation(coproc_no, two, opc1, CRd, CRn, CRm, opc2);
+     }
+     return true;
+@@ -36,6 +39,9 @@ bool TranslatorVisitor::arm_LDC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const u32 imm32 = imm8.ZeroExtend() << 2;
+         const bool index = p;
+         const bool add = u;
+@@ -65,7 +71,16 @@ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
+-        ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
++        // Legacy CP15 DMB encoding used by ARM32 libatomic implementations.
++        // Preserve the barrier as IR so every backend keeps its ordering semantics.
++        if (!two && coproc_no == 15 && opc1 == 0 && CRn == CoprocReg::C7 && CRm == CoprocReg::C10 && opc2 == 5) {
++            ir.DataMemoryBarrier();
++        } else {
++            ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
++        }
+     }
+     return true;
+ }
+@@ -83,6 +98,9 @@ bool TranslatorVisitor::arm_MCRR(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         ir.CoprocSendTwoWords(coproc_no, two, opc, CRm, ir.GetRegister(t), ir.GetRegister(t2));
+     }
+     return true;
+@@ -97,6 +115,9 @@ bool TranslatorVisitor::arm_MRC(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const auto word = ir.CoprocGetOneWord(coproc_no, two, opc1, CRn, CRm, opc2);
+         if (t != Reg::PC) {
+             ir.SetRegister(t, word);
+@@ -121,6 +142,9 @@ bool TranslatorVisitor::arm_MRRC(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const auto two_words = ir.CoprocGetTwoWords(coproc_no, two, opc, CRm);
+         ir.SetRegister(t, ir.LeastSignificantWord(two_words));
+         ir.SetRegister(t2, ir.MostSignificantWord(two_words).result);
+@@ -147,6 +171,9 @@ bool TranslatorVisitor::arm_STC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const u32 imm32 = imm8.ZeroExtend() << 2;
+         const bool index = p;
+         const bool add = u;
+diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
+index e1c5b40..a24dd7b 100644
+--- a/src/dynarmic/interface/A32/a32.h
++++ b/src/dynarmic/interface/A32/a32.h
+@@ -17,6 +17,17 @@
+ namespace Dynarmic {
+ namespace A32 {
+ 
++// Relocatable block emitted by the matching offline code-generation ABI.
++struct OfflineBlock {
++    struct RuntimeRelocation { std::int64_t offset; std::uint32_t target; };
++    struct BlockRelocation { std::int64_t offset; std::uint32_t type; };
++    struct Link { std::uint64_t descriptor; std::vector<BlockRelocation> relocations; };
++    std::uint64_t descriptor, end_descriptor;
++    std::vector<std::uint8_t> code;
++    std::vector<RuntimeRelocation> relocations;
++    std::vector<Link> links;
++};
++
+ class Jit final {
+ public:
+     explicit Jit(UserConfig conf);
+@@ -64,6 +75,12 @@ public:
+      */
+     void ClearHalt(HaltReason hr = HaltReason::UserDefined1);
+ 
++    // Loading is allowed only while the core is stopped; no guest code is run.
++    void ImportBlock(const OfflineBlock& block);
++    void SetThreadRegisters(std::uint32_t read_write, std::uint32_t read_only);
++    std::size_t CachedBlockCount() const;
++    std::array<std::uint32_t,2> ThreadRegisters() const;
++
+     /// View and modify registers.
+     std::array<std::uint32_t, 16>& Regs();
+     const std::array<std::uint32_t, 16>& Regs() const;
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06..78ca843 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <exception>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+@@ -108,6 +109,8 @@ struct UserCallbacks : public TranslateCallbacks {
+ 
+     virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
+ 
++    // The physical counter is optional for clients that never execute MRRC.
++    virtual std::uint64_t GetCNTPCT() { std::terminate(); }
+     virtual void InstructionSynchronizationBarrierRaised() {}
+ 
+     // Timing-related callbacks
+@@ -128,6 +131,7 @@ struct UserConfig {
+     /// Select the architecture version to use.
+     /// There are minor behavioural differences between versions.
+     ArchVersion arch_version = ArchVersion::v8;
++    std::uint16_t coprocessor_mask = 0xffff;
+ 
+     /// This selects other optimizations than can't otherwise be disabled by setting other
+     /// configuration options. This includes:
+@@ -178,6 +182,14 @@ struct UserConfig {
+     /// page boundary.
+     bool only_detect_misalignment_via_page_table_on_page_boundary = false;
+ 
++    // Optional checked backing tables for ordinary memory-call trampolines.
++    // The embedding runtime must keep complete readable/writable pages stable
++    // throughout Run(), clearing forbidden, partial and cross-mapping pages.
++    // Null entries and unaligned accesses retain the original callbacks. These
++    // tables do not change generated blocks or enable unchecked fastmem.
++    std::array<std::uint8_t*, NUM_PAGE_TABLE_ENTRIES>* callback_read_pages = nullptr;
++    std::array<std::uint8_t*, NUM_PAGE_TABLE_ENTRIES>* callback_write_pages = nullptr;
++
+     // Fastmem Pointer
+     // This should point to the beginning of a 4GB address space which is in arranged just like
+     // what you wish for emulated memory to be. If the host page faults on an address, the JIT

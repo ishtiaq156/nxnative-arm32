@@ -255,6 +255,24 @@ class PackReuse(unittest.TestCase):
         self.assertIs(type(info['DMSaveSyncChoice']), int)
         self.assertEqual(info['DMSaveSyncChoice'], 1)   # the host follows DM_SAVE_SYNC_CHOICE (docs/frontends.md, The cloud saves folder)
 
+    def test_arm32_pack_is_explicit_and_pairs_images_with_objects(self):
+        patched = self.tmp/'patched'
+        for p in patched.iterdir(): p.unlink()
+        (patched/'fixture.a32obj').write_bytes(b'authored cache fixture')
+        (patched/'modules.tsv').write_text('authored fixture manifest')
+        for p in (self.tmp/'msl').iterdir(): p.unlink()
+        with self.assertRaisesRegex(SystemExit, 'no rewritten module'):
+            pack_app.selected_inputs(self.args)
+        self.args.arm32 = True
+        with self.assertRaisesRegex(SystemExit, 'no ARM32 image'):
+            pack_app.selected_inputs(self.args)
+        (patched/'fixture.image').write_bytes(b'authored module fixture')
+        mods, msls, *_ = pack_app.selected_inputs(self.args)
+        self.assertEqual({p.name for p in mods}, {'fixture.a32obj', 'fixture.image', 'modules.tsv'})
+        self.assertEqual(msls, [])
+        self.pack()
+        self.assertTrue(plistlib.loads((Path(self.args.out)/'Contents/Info.plist').read_bytes())['DMArm32'])
+
     def test_retargeted_input_symlink_repacks(self):
         msl = self.tmp / 'msl'
         for name in ('left.metallib', 'right.metallib'): (msl / name).write_bytes(b'same library')
@@ -861,6 +879,12 @@ class App(unittest.TestCase):
         for ln in (self.tmp / 'home/host_run.txt').read_text().splitlines():
             k, _, v = ln.partition('='); out[k] = v
         return out
+
+    def test_arm32_headless_error_preserves_exit_without_a_modal(self):
+        p = self.launch(DM_ARM32='1')
+        output = p.communicate(timeout=30)[0].decode()
+        self.assertEqual(p.returncode, 7, output)
+        self.assertEqual(self.host_run()['DM_ARM32'], '1')
 
     def test_layout(self):
         c = self.app / 'Contents'

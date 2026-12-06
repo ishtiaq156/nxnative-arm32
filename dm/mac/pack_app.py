@@ -25,6 +25,7 @@ import shader_lib
 import vol_space   # the space a build may write, with what APFS frees on demand
 MODULE_FILES = ('*.patched.bin', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.exefs.tsv', 'nro.tsv')   # what the host reads from the module folder (build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code)
 MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ (not the Mac build's .metal sources or _b_build.json); an NVN game's b-<chain> goes in as one file of them (shader_lib.py)
+ARM32_MODULE_FILES = ('*.a32obj', '*.image', 'modules.tsv', 'main.npdm', 'runtime-provenance.json')
 # read beside DM_NVN_SHMAP; any of them may be absent (a Vulkan or GL game has no c1_full.tsv). The shader pairs are the pipeline prebuild's (nvn_mtl.m pso_prebuild): without them the
 # app makes no pulling bases, a hybrid draw has no stand-in and a new pipeline compiles on the submit thread (build_ipa.sh copies them into the IPA the same way)
 TABLES = ('shader_map.tsv', 'c1_full.tsv', 'cb_extent.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')
@@ -145,6 +146,7 @@ def info_plist(a, minos, icon):
          'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
          'NSBonjourServices': ['_http._tcp'],   # lan_discovery.m: HTTP discovery on Wi-Fi (dm_lan_peers.h)
          'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': False, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1}
+    if getattr(a, 'arm32', False): p['DMArm32'] = True
     if icon: p['CFBundleIconFile'] = 'AppIcon'
     if getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):
         p['DMPrewarmUploadURL'] = a.prewarm_upload_url
@@ -342,13 +344,20 @@ def selected_inputs(a):
         p = getattr(a, name)
         if p and not (rfs.Path(p).is_dir() if name == 'romfs' else shader_lib.exists(p) if name == 'msl' else Path(p).is_dir()): raise SystemExit(f'no {name} directory at {p}')
     if a.marker and not (rfs.Path(a.romfs) / a.marker).exists(): raise SystemExit(f'no RomFS at {a.romfs} (missing {a.marker})')
-    mods = sorted({p for pat in MODULE_FILES for p in Path(a.patched).glob(pat) if not detritus(p.name)})
-    if not any(p.name.endswith('.patched.bin') for p in mods): raise SystemExit(f'no rewritten module in {a.patched}')
+    arm32 = getattr(a, 'arm32', False)
+    patterns = ARM32_MODULE_FILES if arm32 else MODULE_FILES
+    mods = sorted({p for pat in patterns for p in Path(a.patched).glob(pat) if not detritus(p.name)})
+    if arm32:
+        if not any(p.suffix == '.a32obj' for p in mods) or not (Path(a.patched) / 'modules.tsv').is_file():
+            raise SystemExit(f'no ARM32 objects and module manifest in {a.patched}')
+        for obj in (p for p in mods if p.suffix == '.a32obj'):
+            if not obj.with_suffix('.image').is_file(): raise SystemExit(f'no ARM32 image for {obj}')
+    elif not any(p.name.endswith('.patched.bin') for p in mods): raise SystemExit(f'no rewritten module in {a.patched}')
     for p in mods:
         if p.name.endswith('.patched.bin') and not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
             raise SystemExit(f'no rewriter fixups for {p}')
     msls = msl_inputs(a.msl) if a.msl else []
-    if a.msl and not msls: raise SystemExit(f'no shader libraries at {a.msl}')
+    if a.msl and not msls and not arm32: raise SystemExit(f'no shader libraries at {a.msl}')
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat) if not detritus(p.name)}) if a.pso else []
     if a.pso and (not any(p.suffix == '.mtl4a' for p in pso) or not (Path(a.pso) / 'prebuilt.tsv').is_file()):
         raise SystemExit(f'no pipeline archive with its prebuilt.tsv in {a.pso}')
@@ -630,6 +639,7 @@ def pack(a):
 def parse(argv):
     ap = argparse.ArgumentParser(prog='pack_app.py', description='Pack a self-contained Mac app of a game')
     ap.add_argument('out', help='the app (<name>.app)')
+    ap.add_argument('--arm32', action='store_true', help='pack the ARM32 host and translated CPU blocks')
     ap.add_argument('--host', required=True, help='the Mac host built for the profile')
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')

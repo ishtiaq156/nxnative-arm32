@@ -421,6 +421,8 @@ static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and
 // A host helper thread (audio notify / silent sink, vsync, movie decode) created from a guest thread inherits that thread's class; under DM_QOS_MAP it sets its own instead
 void dm_host_helper_qos(qos_class_t q) { if (g_qos_map) pthread_set_qos_class_self_np(q, 0); }
 static const char *thr_name(thr_t *t, char *buf, size_t n);
+static void (*foreign_thread_entry)(uint64_t,uint64_t,uint64_t);
+void dm_thread_foreign_entry(void (*entry)(uint64_t,uint64_t,uint64_t)) { foreign_thread_entry=entry; }
 static void thread_exit(thr_t *t);
 static void *thread_main(void *p) {
     thr_t *t = p;
@@ -441,6 +443,7 @@ static void *thread_main(void *p) {
     int run = t->started; if (run) t->entered = 1; g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
+    if(foreign_thread_entry) { foreign_thread_entry(t->entry,t->arg,t->stack_top);thread_exit(t); }
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
@@ -1561,15 +1564,26 @@ int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) {
 // Real device: the service hands the read end of a kernel event to the client, and the guest waits on it through SDK nn::os. Host: on a guest thread, call the SDK's own
 // CreateSystemEvent(inter-process=true), and the SDK creates the kernel event through SVC 0x45; the write-end handle is recorded, after which any thread (including the host audio thread) can signal it.
 // The binding table (g_se) sits with the handle table at the top: CloseHandle unbinds through it
+static uint32_t (*foreign_event_create)(void*,int,int);
+static uint32_t (*foreign_event_write_handle)(const void*);
+void dm_system_event_backend(uint32_t (*create)(void*,int,int),uint32_t (*writable)(const void*)) {
+    foreign_event_create=create;foreign_event_write_handle=writable;
+}
 void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on a guest thread (it has to execute SDK code)
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
     if (wh) return;
     if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
-    uint32_t (*create)(void *, int, int) = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
-    uint32_t (*getw)(const void *) = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
-    uint32_t r = create(ev, autoclear, 1);
+    uint32_t (*getw)(const void *) = NULL;
+    uint32_t r;
+    if (foreign_event_create) {
+        r = foreign_event_create(ev, autoclear, 1);
+    } else {
+        uint32_t (*create)(void *, int, int) = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+        getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+        r = create(ev, autoclear, 1);
+    }
     if (r) die("CreateSystemEvent failed %#x", r);
-    wh = getw(ev);
+    wh = foreign_event_write_handle ? foreign_event_write_handle(ev) : getw(ev);
     pthread_mutex_lock(&g_se_lock);
     if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;

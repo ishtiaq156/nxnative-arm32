@@ -296,7 +296,7 @@ static void check_tables_selfcheck(void) {
 int main(void) {
     // Empty/missing sections must still give misses after lazy initialization.
     assert(!hle_implements("absent")); assert(!hle_implements("absent"));
-    force_init(); assert(!force_lookup("absent")); reset_sections();
+    assert(!dm_forced_symbol("absent")); reset_sections();
 
     // Three different names in the same initial bucket exercise probing and a duplicate behind a collision.
     char names[3][32]; unsigned found = 0;
@@ -322,7 +322,7 @@ int main(void) {
         assert(g_force_hits[i] == 1);
     }
     assert(!hle_implements("absent") && !force_lookup("absent") && !g_nstub);
-    assert(force_lookup(names[0]) == &values[0] && g_force_hits[0] == 2);
+    assert(dm_forced_symbol(names[0]) == &values[0] && g_force_hits[0] == 2);
     expect_abort(1);
 
     // Fill through every growth boundary, then query in reverse using different pointers to the same names.

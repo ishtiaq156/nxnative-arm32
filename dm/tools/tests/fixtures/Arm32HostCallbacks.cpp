@@ -1,0 +1,193 @@
+// Authored host callbacks for ARM32 ABI tests. No game code or assets.
+#include "runtime.h"
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <thread>
+#include <stdexcept>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static uint64_t authored_clock=1000000000ull;
+static uint64_t clock_ns(){if(getenv("ARM32_TEST_FIXED_CLOCK"))return authored_clock;return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+static void log(const char* s){fprintf(stderr,"%s\n",s);}
+static void progress(const char*,long,long){}
+static void run(void (*fn)()){fn();}
+static void finish(int){}
+static thread_local bool native_service_identity=false;
+static uint32_t result_service(){fprintf(stderr,"authored result service invoked\n");return 0x1234;}
+static void void_service(){
+    if(!native_service_identity)throw std::runtime_error("SDK service moved off its original native thread");
+    if(getenv("ARM32_TEST_TRACE_TOGGLE")){
+        static unsigned calls=0;authored_clock+=11000000000ull;
+        if(++calls==1)setenv("DM_ARM32_PC_TRACE","1",1);else unsetenv("DM_ARM32_PC_TRACE");
+    }else if(getenv("ARM32_TEST_FIXED_CLOCK"))authored_clock+=10000000;
+    fprintf(stderr,"authored void service invoked\n");
+}
+static uint32_t notification_service(uint32_t* out){static unsigned count;if(count++)return 0;*out=31;return 1;}
+static uint32_t vibration_batch(const uint32_t* handles,const float* values,int count){
+    if(count!=2 || handles[0]!=17 || handles[1]!=18 || values[0]!=0.5f || values[4]!=1.0f)throw std::runtime_error("vibration batch ABI mismatch");
+    return 0x42;
+}
+static uint32_t size_service(size_t* out){fprintf(stderr,"authored size service invoked\n");*out=getenv("ARM32_TEST_LARGE_SIZE")?0x100000000ull:0x1000;return 0;}
+static uint64_t wide_service(){return 0x123456789abcdef0ull;}
+static void scalar_service(uint32_t a,uint32_t b){fprintf(stderr,"authored scalar args %u/%u\n",a,b);}
+static void float_service(float a,float b){if(a!=0.5f || b!=1.25f)throw std::runtime_error("hard-float service ABI mismatch");fprintf(stderr,"authored float service passed\n");}
+static uint32_t report_save(void* self,const unsigned char* uid){
+    if(static_cast<unsigned char*>(self)[0]!=0x44 || uid[0]!=0x55 || uid[15]!=0x66)throw std::runtime_error("report UID ABI mismatch");
+    fprintf(stderr,"authored report save passed\n");return 0x42;
+}
+static uint32_t mii_get(void*,int* out,unsigned char* data,int count,int source){
+    if(count!=2 || source!=2)throw std::runtime_error("Mii array ABI mismatch");
+    data[0]=17;data[92]=34;*out=2;return 0;
+}
+static uint32_t system_data_size(size_t* out,uint64_t id){if(id!=0x0100000000000802ull)throw std::runtime_error("system data id ABI mismatch");*out=0x1000;return 0;}
+static uint32_t system_data_mount(const char* name,uint64_t id,unsigned char* cache,size_t size){
+    if(strcmp(name,"mii") || id!=0x0100000000000802ull || size!=4)throw std::runtime_error("system data mount ABI mismatch");cache[0]=0x44;return 0;
+}
+static uint64_t language_service(){return 0x53552d6e65ull;}
+static uint64_t language_make(uint32_t language){return 0x1122334400000000ull|language;}
+static constexpr uint64_t native_file=0x4000000000001230ull;
+static uint32_t file_open(uint64_t* out,const char*,int mode){if(mode!=1)throw std::runtime_error("wrong open mode");*out=native_file;return 0;}
+static uint32_t file_read(size_t* out,uint64_t h,int64_t offset,void* data,size_t size){
+    if(h!=native_file || offset!=0x100000005ll || size!=3)throw std::runtime_error("file read ABI mismatch");
+    memcpy(data,"XYZ",3);*out=3;return 0;
+}
+static uint32_t file_create(const char* path,int64_t size){if(strcmp(path,"XYZ") || size!=0x100000005ll)throw std::runtime_error("file create ABI mismatch");fprintf(stderr,"authored file create passed\n");return 0x42;}
+static uint32_t file_write(uint64_t h,int64_t offset,const void* data,size_t size,const uint32_t* option){
+    if(h!=native_file || offset!=0x100000005ll || size!=3 || memcmp(data,"XYZ",3) || *option!=1)throw std::runtime_error("file write ABI mismatch");
+    fprintf(stderr,"authored file write passed\n");return 0;
+}
+static uint32_t file_resize(uint64_t h,int64_t size){if(h!=native_file || size!=0x200000007ll)throw std::runtime_error("file resize ABI mismatch");fprintf(stderr,"authored file resize passed\n");return 0;}
+static uint32_t file_flush(uint64_t h){if(h!=native_file)throw std::runtime_error("file flush handle mismatch");fprintf(stderr,"authored file flush passed\n");return 0x77;}
+static void view_defaults(void* data){memset(data,0,16);static_cast<uint32_t*>(data)[0]=0x12345678;}
+static void clear_depth(void* buffer,float depth,uint32_t mask,int stencil,int stencil_mask){
+    if(buffer || depth!=0.5f || mask!=1 || stencil!=7 || stencil_mask!=255)throw std::runtime_error("hard-float NVN argument mismatch");
+    fprintf(stderr,"authored hard-float NVN call passed\n");
+}
+static float sampler_bias(const void*){return 1.25f;}
+static uint32_t texture_flags(const void*){throw std::runtime_error("invalid texture reached native host");}
+static void vertex_defaults(void* p){memset(p,0,16);static_cast<uint32_t*>(p)[0]=0x25;}
+static uint32_t vertex_format(const void* p){return static_cast<const uint32_t*>(p)[0];}
+static uint8_t* authored_map_backing;
+static unsigned authored_map_calls;
+static uintptr_t authored_guard_page;
+static size_t authored_page_size;
+static volatile sig_atomic_t authored_guard_faults;
+static void authored_guard_handler(int sig,siginfo_t* info,void*){
+    uintptr_t at=reinterpret_cast<uintptr_t>(info->si_addr);
+    if(at<authored_guard_page || at-authored_guard_page>=authored_page_size)_exit(128+sig);
+    if(mprotect(reinterpret_cast<void*>(authored_guard_page),authored_page_size,PROT_READ|PROT_WRITE))_exit(99);
+    authored_guard_faults=authored_guard_faults+1;
+}
+static void map_device_integer(const void* device,int parameter,void* out){
+    if(device || parameter)throw std::runtime_error("authored map query ABI mismatch");
+    authored_map_backing=static_cast<uint8_t*>(out);*static_cast<uint32_t*>(out)=0x55;
+}
+static uint8_t map_buffer_initialize(void* buffer,const void* builder){
+    if(!buffer || builder)throw std::runtime_error("authored buffer initialization ABI mismatch");
+    *static_cast<uint64_t*>(buffer)=0x425546;return 1;
+}
+static void* map_buffer(const void* buffer){
+    if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored buffer map ABI mismatch");
+    ++authored_map_calls;
+    const char* mode=getenv("ARM32_TEST_BUFFER_MAP");
+    if(mode && !strcmp(mode,"second_null") && authored_map_calls>1)return nullptr;
+    if(mode && !strcmp(mode,"alternating"))return authored_map_backing+(authored_map_calls%2?4:8);
+    if(mode && !strcmp(mode,"null"))return nullptr;
+    if(mode && !strcmp(mode,"foreign")){static uint8_t foreign[4];return foreign;}
+    if(mode && !strcmp(mode,"guarded")){
+        authored_guard_page=reinterpret_cast<uintptr_t>(authored_map_backing)&~(authored_page_size-1);
+        if(mprotect(reinterpret_cast<void*>(authored_guard_page),authored_page_size,PROT_READ))throw std::runtime_error("authored guard protection failed");
+    }
+    return authored_map_backing+4;
+}
+static void map_buffer_finalize(void* buffer){
+    if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored map finalize ABI mismatch");
+    *static_cast<uint64_t*>(buffer)=0;
+}
+static void* nvn_bootstrap(const char* name){
+    if(!strcmp(name,"nvnTextureViewSetDefaults"))return reinterpret_cast<void*>(view_defaults);
+    if(!strcmp(name,"nvnCommandBufferClearDepthStencil"))return reinterpret_cast<void*>(clear_depth);
+    if(!strcmp(name,"nvnSamplerBuilderGetLodBias"))return reinterpret_cast<void*>(sampler_bias);
+    if(!strcmp(name,"nvnTextureGetFlags"))return reinterpret_cast<void*>(texture_flags);
+    if(!strcmp(name,"nvnVertexAttribStateSetDefaults"))return reinterpret_cast<void*>(vertex_defaults);
+    if(!strcmp(name,"nvnVertexAttribStateGetStreamIndex"))return reinterpret_cast<void*>(vertex_format);
+    if(!strcmp(name,"nvnDeviceGetInteger"))return reinterpret_cast<void*>(map_device_integer);
+    if(!strcmp(name,"nvnBufferInitialize"))return reinterpret_cast<void*>(map_buffer_initialize);
+    if(!strcmp(name,"nvnBufferMap"))return reinterpret_cast<void*>(map_buffer);
+    if(!strcmp(name,"nvnBufferFinalize"))return reinterpret_cast<void*>(map_buffer_finalize);
+    if(!strcmp(name,"nvnMemoryPoolInitialize"))return reinterpret_cast<void*>(map_buffer_initialize);
+    if(!strcmp(name,"nvnMemoryPoolMap"))return reinterpret_cast<void*>(map_buffer);
+    if(!strcmp(name,"nvnMemoryPoolFinalize"))return reinterpret_cast<void*>(map_buffer_finalize);
+    return nullptr;
+}
+static void (*worker_entry)(uint64_t,uint64_t,uint64_t);
+static uint64_t entry_pc,entry_arg,entry_stack;
+static std::thread worker;
+static void set_worker(void (*fn)(uint64_t,uint64_t,uint64_t)){worker_entry=fn;}
+static uint32_t init_thread(){native_service_identity=true;return 0x1001;}
+static int thread_service(int svc,uint64_t* r){
+    if(!native_service_identity)throw std::runtime_error("kernel service moved off its original native thread");
+    switch(svc){
+    case 0x0d:r[0]=0;return 1;
+    case 0x10:r[0]=1;return 1;
+    case 0x08:entry_pc=r[1];entry_arg=r[2];entry_stack=r[3];r[0]=0;r[1]=0x1002;return 1;
+    case 0x09:worker=std::thread([]{native_service_identity=true;worker_entry(entry_pc,entry_arg,entry_stack);});r[0]=0;return 1;
+    case 0x18:worker.join();r[0]=0;r[1]=0;return 1;
+    case 0x34:{
+        uint64_t timeout=getenv("ARM32_TEST_INFINITE_WAIT")?UINT64_MAX:0x1234567887654321ull;
+        if(r[1]!=2 || r[2]!=7 || r[3]!=timeout || *reinterpret_cast<uint32_t*>(r[0])!=7)
+            throw std::runtime_error("address-arbiter wait ABI mismatch");
+        fprintf(stderr,"authored address-arbiter wait passed\n");r[0]=0xea01;return 1;
+    }
+    case 0x35:
+        if(r[1]!=1 || r[2]!=7 || uint32_t(r[3])!=UINT32_MAX || *reinterpret_cast<uint32_t*>(r[0])!=7)
+            throw std::runtime_error("address-arbiter signal ABI mismatch");
+        *reinterpret_cast<uint32_t*>(r[0])=8;
+        fprintf(stderr,"authored address-arbiter signal passed\n");r[0]=0;return 1;
+    default:throw std::runtime_error("unexpected authored thread SVC");
+    }
+}
+static void* resolve(const char* name){
+    if(!strcmp(name,"_ZN2nn2sf4hipc31InitializeHipcServiceResolutionEv"))return reinterpret_cast<void*>(result_service);
+    if(!strcmp(name,"_ZN2nn2oe10InitializeEv"))return reinterpret_cast<void*>(void_service);
+    if(!strcmp(name,"_ZN2nn2oe25TryPopNotificationMessageEPj"))return reinterpret_cast<void*>(notification_service);
+    if(!strcmp(name,"_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi"))return reinterpret_cast<void*>(vibration_batch);
+    if(!strcmp(name,"_ZN2nn2fs22QueryMountRomCacheSizeEPm"))return reinterpret_cast<void*>(size_service);
+    if(!strcmp(name,"_ZN2nn6applet23GetAppletResourceUserIdEv"))return reinterpret_cast<void*>(wide_service);
+    if(!strcmp(name,"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi"))return reinterpret_cast<void*>(scalar_service);
+    if(!strcmp(name,"_ZN2nn2oe24SetExpectedVolumeBalanceEff"))return reinterpret_cast<void*>(float_service);
+    if(!strcmp(name,"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE"))return reinterpret_cast<void*>(report_save);
+    if(!strcmp(name,"_ZN2nn3mii8Database3GetEPiPNS0_15CharInfoElementEii"))return reinterpret_cast<void*>(mii_get);
+    if(!strcmp(name,"_ZN2nn2fs29QueryMountSystemDataCacheSizeEPmNS_3ncm12SystemDataIdE"))return reinterpret_cast<void*>(system_data_size);
+    if(!strcmp(name,"_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm"))return reinterpret_cast<void*>(system_data_mount);
+    if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
+    if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
+    if(!strcmp(name,"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci"))return reinterpret_cast<void*>(file_open);
+    if(!strcmp(name,"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm"))return reinterpret_cast<void*>(file_read);
+    if(!strcmp(name,"_ZN2nn2fs10CreateFileEPKcl"))return reinterpret_cast<void*>(file_create);
+    if(!strcmp(name,"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE"))return reinterpret_cast<void*>(file_write);
+    if(!strcmp(name,"_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl"))return reinterpret_cast<void*>(file_resize);
+    if(!strcmp(name,"_ZN2nn2fs9FlushFileENS0_10FileHandleE"))return reinterpret_cast<void*>(file_flush);
+    if(!strcmp(name,"nvnBootstrapLoader"))return reinterpret_cast<void*>(nvn_bootstrap);
+    if(!strcmp(name,"_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE"))return reinterpret_cast<void*>(result_service);
+    if(!strcmp(name,"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"))return reinterpret_cast<void*>(result_service);
+    return nullptr;
+}
+int main(int argc,char** argv){if(argc!=2)return 2;native_service_identity=true;dm_arm32_host host={clock_ns,log,progress,run,finish,resolve};
+    if(getenv("ARM32_TEST_THREADS")){host.init_thread=init_thread;host.thread_svc=thread_service;host.thread_backend=set_worker;}
+    const char* mode=getenv("ARM32_TEST_BUFFER_MAP");
+    if(mode && !strcmp(mode,"guarded")){
+        authored_page_size=getpagesize();
+        struct sigaction action{};action.sa_sigaction=authored_guard_handler;action.sa_flags=SA_SIGINFO;
+        sigemptyset(&action.sa_mask);
+        if(sigaction(SIGBUS,&action,nullptr) || sigaction(SIGSEGV,&action,nullptr))return 98;
+    }
+    int result=dm_arm32_run(argv[1],&host,0);
+    if(getenv("ARM32_TEST_REPORT_MAP_CALLS"))fprintf(stderr,"authored native map calls=%u\n",authored_map_calls);
+    if(mode && !strcmp(mode,"guarded"))fprintf(stderr,"authored native write guard handled %d fault(s)\n",int(authored_guard_faults));
+    if(getenv("ARM32_TEST_REPORT_MAP_WORD") && authored_map_backing)
+        fprintf(stderr,"authored mapped word after execution %#x\n",*reinterpret_cast<uint32_t*>(authored_map_backing));
+    return result;}

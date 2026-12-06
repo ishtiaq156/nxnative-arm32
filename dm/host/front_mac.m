@@ -1201,10 +1201,12 @@ static void (^g_fs_failed)(void);
 @end
 
 typedef struct { void (*fn)(void); } guest_arg;
+static int guest_exit_status;
+void front_guest_exit_status(int status) { guest_exit_status = status; }
 static void *guest_tramp(void *p) {
     static char alt[65536];                       // The signal alternate stack is per thread; crash printing must also work on the guest thread
     stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt}; sigaltstack(&ss, 0);
-    ((guest_arg *)p)->fn(); LOG("guest thread finished"); exit(0);
+    ((guest_arg *)p)->fn(); LOG("guest thread finished"); exit(guest_exit_status);
 }
 
 // Metal reads MTL_HUD_ENABLED when the process makes its first device, which can be before the window: set from DM_METAL_HUD before main (set in front_run, the HUD did not show)

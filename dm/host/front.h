@@ -131,3 +131,6 @@ void dm_web_failed(const char *why);
 // again, when the player allowed notifications (else it asks on screen to open the app again); it returns when the notification is scheduled. With no DM_EXEC_OUT (an app of one program, which asks to start itself again) it asks the player on
 // screen to open the app again. The default (hle_oe.c, weak) returns at once
 void front_program_handoff(int index, const char *name);
+
+// Set the exit status before a guest callback returns (default success).
+void front_guest_exit_status(int status);

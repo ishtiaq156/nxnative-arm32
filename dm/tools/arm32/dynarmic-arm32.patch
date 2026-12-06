@@ -1,0 +1,179 @@
+diff --git a/src/dynarmic/backend/arm64/a32_jitstate.h b/src/dynarmic/backend/arm64/a32_jitstate.h
+index 978bf84..9dffc30 100644
+--- a/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -31,6 +31,11 @@ struct A32JitState {
+ 
+     u32 exclusive_state = 0;
+ 
++    // Guest CP15 thread registers belong to each A32 CPU context. Keeping them
++    // here avoids embedding host TLS pointers into offline-compiled blocks.
++    u32 tpidrurw = 0;
++    u32 tpidruro = 0;
++
+     u32 Cpsr() const;
+     void SetCpsr(u32 cpsr);
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+index 5115fbb..92d7b77 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+@@ -10,6 +10,7 @@
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
++#include "dynarmic/backend/arm64/stack_layout.h"
+ #include "dynarmic/interface/A32/coprocessor.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/microinstruction.h"
+@@ -75,6 +76,14 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
+     const auto CRm = static_cast<A32::CoprocReg>(coproc_info[4]);
+     const auto opc2 = static_cast<unsigned>(coproc_info[5]);
+ 
++    // TPIDRURW is writable in user mode; TPIDRURO is read-only there.
++    if (coproc_num == 15 && !two && opc1 == 0 && CRn == A32::CoprocReg::C13 && CRm == A32::CoprocReg::C0 && opc2 == 2) {
++        auto value = ctx.reg_alloc.ReadW(args[1]);
++        RegAlloc::Realize(value);
++        code.STR(value, Xstate, offsetof(A32JitState, tpidrurw));
++        return;
++    }
++
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+         EmitCoprocessorException();
+@@ -161,6 +170,14 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
+     const auto CRm = static_cast<A32::CoprocReg>(coproc_info[4]);
+     const auto opc2 = static_cast<unsigned>(coproc_info[5]);
+ 
++    // ARM user-mode TPIDRURW / TPIDRURO, not a host-process address.
++    if (coproc_num == 15 && !two && opc1 == 0 && CRn == A32::CoprocReg::C13 && CRm == A32::CoprocReg::C0 && (opc2 == 2 || opc2 == 3)) {
++        auto value = ctx.reg_alloc.WriteW(inst);
++        RegAlloc::Realize(value);
++        code.LDR(value, Xstate, opc2 == 2 ? offsetof(A32JitState, tpidrurw) : offsetof(A32JitState, tpidruro));
++        return;
++    }
++
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+         EmitCoprocessorException();
+@@ -200,6 +217,23 @@ void EmitIR<IR::Opcode::A32CoprocGetTwoWords>(oaknut::CodeGenerator& code, EmitC
+     const unsigned opc = coproc_info[2];
+     const auto CRm = static_cast<A32::CoprocReg>(coproc_info[3]);
+ 
++    // MRRC p15, 0, Rt, Rt2, c14 reads the architectural physical counter.
++    // Reuse the symbolic host-counter linkage, keeping offline code relocatable.
++    if (coproc_num == 15 && !two && opc == 0 && CRm == A32::CoprocReg::C14) {
++        ctx.reg_alloc.PrepareForCall();
++        if (!ctx.conf.wall_clock_cntpct && ctx.conf.enable_cycle_counting) {
++            code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
++            code.SUB(X1, X1, Xticks);
++            EmitRelocation(code, ctx, LinkTarget::AddTicks);
++            EmitRelocation(code, ctx, LinkTarget::GetTicksRemaining);
++            code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
++            code.MOV(Xticks, X0);
++        }
++        EmitRelocation(code, ctx, LinkTarget::GetCNTPCT);
++        ctx.reg_alloc.DefineAsRegister(inst, X0);
++        return;
++    }
++
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+         EmitCoprocessorException();
+diff --git a/src/dynarmic/frontend/A32/translate/a32_translate.h b/src/dynarmic/frontend/A32/translate/a32_translate.h
+index 0f2c3a1..e25c271 100644
+--- a/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -29,6 +29,10 @@ struct TranslationOptions {
+     /// If this is false, we treat the instruction as a NOP.
+     /// If this is true, we emit an ExceptionRaised instruction.
+     bool hook_hint_instructions = true;
++
++    // Absent coprocessors raise an architectural undefined-instruction fault.
++    // Default preserves clients that provide arbitrary coprocessor callbacks.
++    u16 coprocessor_mask = 0xffff;
+ };
+ 
+ /**
+diff --git a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+index 29748a6..a725bd0 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/coprocessor.cpp
+@@ -16,6 +16,9 @@ bool TranslatorVisitor::arm_CDP(Cond cond, size_t opc1, CoprocReg CRn, CoprocReg
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         ir.CoprocInternalOperation(coproc_no, two, opc1, CRd, CRn, CRm, opc2);
+     }
+     return true;
+@@ -36,6 +39,9 @@ bool TranslatorVisitor::arm_LDC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const u32 imm32 = imm8.ZeroExtend() << 2;
+         const bool index = p;
+         const bool add = u;
+@@ -65,7 +71,16 @@ bool TranslatorVisitor::arm_MCR(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
+-        ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
++        // Legacy CP15 DMB encoding used by ARM32 libatomic implementations.
++        // Preserve the barrier as IR so every backend keeps its ordering semantics.
++        if (!two && coproc_no == 15 && opc1 == 0 && CRn == CoprocReg::C7 && CRm == CoprocReg::C10 && opc2 == 5) {
++            ir.DataMemoryBarrier();
++        } else {
++            ir.CoprocSendOneWord(coproc_no, two, opc1, CRn, CRm, opc2, ir.GetRegister(t));
++        }
+     }
+     return true;
+ }
+@@ -83,6 +98,9 @@ bool TranslatorVisitor::arm_MCRR(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         ir.CoprocSendTwoWords(coproc_no, two, opc, CRm, ir.GetRegister(t), ir.GetRegister(t2));
+     }
+     return true;
+@@ -97,6 +115,9 @@ bool TranslatorVisitor::arm_MRC(Cond cond, size_t opc1, CoprocReg CRn, Reg t, si
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const auto word = ir.CoprocGetOneWord(coproc_no, two, opc1, CRn, CRm, opc2);
+         if (t != Reg::PC) {
+             ir.SetRegister(t, word);
+@@ -121,6 +142,9 @@ bool TranslatorVisitor::arm_MRRC(Cond cond, Reg t2, Reg t, size_t coproc_no, siz
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const auto two_words = ir.CoprocGetTwoWords(coproc_no, two, opc, CRm);
+         ir.SetRegister(t, ir.LeastSignificantWord(two_words));
+         ir.SetRegister(t2, ir.MostSignificantWord(two_words).result);
+@@ -147,6 +171,9 @@ bool TranslatorVisitor::arm_STC(Cond cond, bool p, bool u, bool d, bool w, Reg n
+     const bool two = cond == Cond::NV;
+ 
+     if (two || ArmConditionPassed(cond)) {
++        if (!(options.coprocessor_mask & (1u << coproc_no))) {
++            return UndefinedInstruction();
++        }
+         const u32 imm32 = imm8.ZeroExtend() << 2;
+         const bool index = p;
+         const bool add = u;

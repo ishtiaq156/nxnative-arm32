@@ -39,6 +39,11 @@ static void create_keys(void) {
     LOG("key numbers K18=%lu KTLS=%lu KTLR=%lu KGATE=%lu", g_key18, g_keytls, g_keytlr, g_keygate);
 }
 
+void dm_loader_thread_keys_init(void) {
+    static pthread_once_t once=PTHREAD_ONCE_INIT;
+    pthread_once(&once,create_keys);
+}
+
 // K slot check: the pthread TSD layout is fixed, slot = tpidrro_el0 + 8*key
 static void tsd_check(void) {
     pthread_setspecific(g_key18, (void *)0x1234);
@@ -190,10 +195,22 @@ int dm_sdk_modules(module_t **out, int max) {
     return n;
 }
 
+static int foreign_sdk_major;
+void dm_foreign_sdk_image(const void *image,size_t size) {
+    const char *b=image,*end=b+size;
+    for(const char *p=b;p+7<end;p++)if(!memcmp(p,"_nnSdk-",7) && p-b>=11 && !strncasecmp(p-11,"NintendoSDK",11)) {
+        unsigned major=0;const char* q=p+7;
+        while(q<end && *q>='0' && *q<='9'){major=major*10+(*q++-'0');if(major>1000)break;}
+        if(major && major<1000){foreign_sdk_major=major;LOG("ARM32 SDK version: %u",major);return;}
+    }
+    die("[RED] ARM32 SDK version metadata not found");
+}
+
 // SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
 // Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
 int dm_sdk_major(void) {
+    if(foreign_sdk_major)return foreign_sdk_major;
     static int major = -1;
     if (major >= 0) return major;
     major = 0;
@@ -471,6 +488,11 @@ static void *force_lookup(const char *name) {
         }
     }
     return NULL;
+}
+// ARM32's typed ABI adapters use the same authored service implementations.
+void *dm_forced_symbol(const char *name) {
+    if (!g_fmask) force_init();
+    return force_lookup(name);
 }
 // Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
 static void force_check(void) {

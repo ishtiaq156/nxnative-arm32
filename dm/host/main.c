@@ -10,6 +10,39 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef DM_ARM32_RUNTIME
+#include "hle.h"
+#include "../tools/arm32/runtime.h"
+void *dm_forced_symbol(const char *name);
+void dm_loader_thread_keys_init(void);
+void dm_foreign_sdk_image(const void*,size_t);
+void dm_thread_foreign_entry(void (*)(uint64_t,uint64_t,uint64_t));
+uint32_t svc_thread_main_init(void);
+void guest_thread_init(void);
+int svc_thread(int,uint64_t*);
+void dm_system_event_backend(uint32_t (*)(void*,int,int),uint32_t (*)(const void*));
+static uint32_t arm32_init_thread(void) { void hid_keys_init(void);dm_loader_thread_keys_init();guest_thread_init();hid_keys_init();return svc_thread_main_init(); }
+extern int nvn_fmt_bpb(int,int*,int*);
+static void arm32_log(const char *s) { LOG("%s", s); }
+void *dm_pcmout_open(int);void dm_pcmout_start(void*);void dm_pcmout_close(void*);
+int dm_pcmout_append(void*,void*);void *dm_pcmout_released(void*);void dm_pcmout_wait(void*,int);
+void dm_thread_mark_host(void);
+typedef struct {void *output;int next;int16_t data[4][2048];aout_buf buffers[4];} arm32_pcm;
+static void *arm32_pcm_open(void){
+    arm32_pcm *p=calloc(1,sizeof *p);if(!p)die("ARM32 audio output allocation failed");
+    p->output=dm_pcmout_open(2);for(int i=0;i<4;i++)p->buffers[i]=(aout_buf){.ptr=p->data[i],.cap=sizeof p->data[i]};
+    dm_pcmout_start(p->output);return p;
+}
+static void arm32_pcm_write(void *opaque,const int16_t *data,size_t frames){
+    arm32_pcm *p=opaque;if(frames>1024)die("ARM32 audio frame exceeds output capacity");
+    aout_buf *b=NULL;
+    if(p->next<4)b=&p->buffers[p->next++];
+    else while(!(b=dm_pcmout_released(p->output)))dm_pcmout_wait(p->output,10);
+    memcpy(b->ptr,data,frames*4);b->size=frames*4;
+    if(!dm_pcmout_append(p->output,b))die("ARM32 audio output rejected a buffer");
+}
+static void arm32_pcm_close(void *opaque){arm32_pcm *p=opaque;dm_pcmout_close(p->output);free(p);}
+#endif
 void probe_install(void); void hid_keys_init(void); void stubs_report(void); void crash_install(void); void guest_thread_init(void); void guest_gate_stack(int own_stack); uint32_t svc_thread_main_init(void);
 typedef void (*fn0)(void); typedef void (*fn2)(uint64_t, uint64_t); typedef void (*fnp)(void *);
 static void *req(const char *n){ void *p=guest_sym(n); if(!p) die("missing symbol %s", n); return p; }
@@ -176,6 +209,16 @@ void dm_host_preload_start(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check-tables")) { int dm_check_tables(void); return dm_check_tables(); }   // build-time check of the linked __DATA,swforce table (loader.c)
     { int mtl_pso_prebuild_tool(void); int r = mtl_pso_prebuild_tool(); if (r) return r == 2; }   // DM_PSO_PREBUILD=tool: what a first start would build, made with no game (nvn_mtl.m)
+#ifdef DM_ARM32_RUNTIME
+    if (getenv("DM_ARM32")) {
+        if (argc < 2) return 2;
+        g_t0_ns = proc_start_mono_ns(); flags_init();crash_install();
+        {void crash_set_dump_hook(void (*)(void));void svc_thread_dump(void);crash_set_dump_hook(svc_thread_dump);}
+        uint64_t guest_ns(void);
+        const struct dm_arm32_host bridge = {guest_ns, arm32_log, front_progress, front_run, front_guest_exit_status, dm_forced_symbol, arm32_init_thread, svc_thread, dm_system_event_backend, dm_foreign_sdk_image, dm_thread_foreign_entry, nvn_fmt_bpb, arm32_pcm_open, arm32_pcm_write, arm32_pcm_close, dm_thread_mark_host};
+        return dm_arm32_run(argv[1], &bridge, getenv("DM_ARM32_VALIDATE_ONLY") != NULL);
+    }
+#endif
     if (getenv("DM_PRELOAD")) dm_host_preload_start(argc, argv);   // Exercise the early-start path on Mac (on iOS it is called from the App's main())
     if (atomic_load(&g_pre.started)) {
         pthread_join(g_pre.th, NULL);

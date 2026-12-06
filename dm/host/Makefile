@@ -97,6 +97,15 @@ endif
 OBJ_DIR = gen/$(GAME)/obj
 HOST_OBJ = $(foreach s,$(HOST_SRC),$(if $(filter ../gfx/%,$(s)),$(OBJ_DIR)/gfx/$(s:../gfx/%=%).o,$(OBJ_DIR)/host/$(s).o))   # the line's order: the link lays code out in it
 HOST_BIN = gen/$(GAME)/dmhost
+ifneq ($(strip $(ARM32_LIB_DIR)),)
+HOST_CFLAGS += -DDM_ARM32_RUNTIME
+OBJ_DIR = gen/$(GAME)/obj-arm32
+HOST_BIN = gen/$(GAME)/dmhost-arm32
+ARM32_LIBS = "$(ARM32_LIB_DIR)/libnx_arm32_runtime.a" "$(ARM32_LIB_DIR)/dynarmic/src/dynarmic/libdynarmic.a" "$(ARM32_LIB_DIR)/dynarmic/externals/mcl/src/libmcl.a" "$(ARM32_LIB_DIR)/fmt/libfmt.a" -lc++
+.PHONY: arm32_host
+arm32_host: $(HOST_BIN)
+$(HOST_BIN): FORCE
+endif
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
@@ -104,7 +113,7 @@ $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
 $(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(HOST_FRAMEWORKS)
+	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(HOST_FRAMEWORKS) $(ARM32_LIBS)
 	./$@ --check-tables || { rm -f $@; exit 1; }
 	dsymutil $@
 ifneq ($(strip $(GAME)),)

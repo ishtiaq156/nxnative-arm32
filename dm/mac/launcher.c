@@ -326,5 +326,11 @@ int main(int argc, char **argv) {
     }
     if (WIFSIGNALED(status)) { fprintf(stderr, "launcher: the host stopped on signal %d\n", WTERMSIG(status)); return 128 + WTERMSIG(status); }
     fprintf(stderr, "launcher: the host exited with %d\n", WEXITSTATUS(status));
+    // The ARM32 host can stop before its first frame; show the existing log location.
+    if (window && WEXITSTATUS(status) && getenv("DM_ARM32")) {
+        char message[PATH_MAX + 256];
+        snprintf(message, sizeof message, "The ARM32 host stopped before gameplay.\n\nFull diagnostic log:\n%s", log);
+        alert(name, message);
+    }
     return WEXITSTATUS(status);
 }

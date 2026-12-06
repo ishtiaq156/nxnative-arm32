@@ -1,0 +1,5 @@
+{
+  "dynarmic": {"url": "https://github.com/lioncash/dynarmic.git", "commit": "a41c380246d3d9f9874f0f792d234dc0cc17c180"},
+  "fmt": {"url": "https://github.com/fmtlib/fmt.git", "commit": "40626af88bd7df9a5fb80be7b25ac85b122d6c21"},
+  "boost": {"url": "https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.bz2", "sha256": "cc4b893acf645c9d4b698e9a0f08ca8846aa5d6c68275c14c3e7949c24109454"}
+}

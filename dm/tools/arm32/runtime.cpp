@@ -1,0 +1,1352 @@
+// ARM32 module loader and offline-cache consumer. Unsupported Horizon services
+// stop with their actual SVC number and guest PC; they are never successful stubs.
+#include "runtime.h"
+#include "guest_memory_lock.h"
+#include "core_turn_queue.h"
+#include "core_executor.h"
+#include "../../gfx/nvn/nvn_protos.h"
+#include <dynarmic/interface/A32/a32.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <cstdlib>
+#include <CommonCrypto/CommonDigest.h>
+#include <fstream>
+#include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <deque>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <span>
+#include <string_view>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <libkern/OSCacheControl.h>
+#include <vector>
+#include <unordered_map>
+namespace {
+using u32=uint32_t; using u64=uint64_t;
+constexpr u32 HeapBase=0x30000000,HeapCapacity=0xc0000000,ThreadLocalBase=0xf0000000,StackBase=0xf8000000;
+constexpr u32 NvnCallBase=0xf2000000;
+constexpr u32 ObjectTokenBase=0xf1000000;
+constexpr u32 ReturnPC=0xffe00000, CallbackA=ReturnPC+16, CallbackB=ReturnPC+32;
+// Frequent graphics calls leave the core after only a few guest instructions.
+// A 100k-instruction rival slice between every such call starved the frame
+// thread for seconds. Short, FIFO turns bound that latency without guest sleeps.
+constexpr u64 CpuQuantum=1000;
+u64 number(std::istream& f){unsigned char b[8];if(!f.read((char*)b,8))throw std::runtime_error("truncated cached object");u64 v=0;for(unsigned i=0;i<8;i++)v|=u64(b[i])<<(i*8);return v;}
+std::vector<char> file(const std::string& path){std::ifstream f(path,std::ios::binary);if(!f)throw std::runtime_error("cannot read "+path);return {std::istreambuf_iterator<char>(f),{}};}
+std::string sha256(const std::string& path){
+    std::ifstream f(path,std::ios::binary);if(!f)throw std::runtime_error("cannot hash "+path);
+    CC_SHA256_CTX state;CC_SHA256_Init(&state);std::array<char,65536> buffer;
+    while(f){f.read(buffer.data(),buffer.size());if(f.gcount())CC_SHA256_Update(&state,buffer.data(),f.gcount());}
+    if(!f.eof())throw std::runtime_error("cache hash read failed");
+    unsigned char bytes[32];CC_SHA256_Final(bytes,&state);std::ostringstream out;
+    for(auto b:bytes)out<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(b);return out.str();
+}
+struct Region {
+    u32 base; size_t size; unsigned permission; std::string name; uint8_t* data;bool owns;
+    Region(u32 b,size_t s,unsigned p,std::string n,uint8_t* backing=nullptr):base(b),size((s+4095)&~size_t(4095)),permission(p),name(std::move(n)),owns(!backing) {
+        if(backing){data=backing;return;}
+        data=(uint8_t*)mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+        if(data==MAP_FAILED)throw std::runtime_error("guest memory allocation failed");
+    }
+    ~Region(){if(owns)munmap(data,size);}
+};
+struct Module {
+    std::string name,image_hash,object_hash;u32 base,text,data_start;size_t image_size,bss;u64 expected_blocks=0;
+    std::map<u32,u32> dynamic;
+    struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
+    std::vector<Symbol> symbols; Region* memory;
+};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
+// Explicit ABI recipes call the same authored service implementations as the
+// native loader. Guest pointers and 32-bit output sizes are validated/adapted.
+constexpr ServiceBinding ServiceBindings[] = {
+    {"memcpy",false,ServiceAdapter::MemoryCopy},{"memmove",false,ServiceAdapter::MemoryMove},
+    {"memset",false,ServiceAdapter::MemorySet},
+    {"__aeabi_memcpy",false,ServiceAdapter::MemoryCopy},
+    {"__aeabi_memcpy4",false,ServiceAdapter::MemoryCopy},{"__aeabi_memcpy8",false,ServiceAdapter::MemoryCopy},
+    {"__aeabi_memmove",false,ServiceAdapter::MemoryMove},
+    {"__aeabi_memmove4",false,ServiceAdapter::MemoryMove},{"__aeabi_memmove8",false,ServiceAdapter::MemoryMove},
+    {"__aeabi_memset",false,ServiceAdapter::AeabiSet},
+    {"__aeabi_memset4",false,ServiceAdapter::AeabiSet},{"__aeabi_memset8",false,ServiceAdapter::AeabiSet},
+    {"__aeabi_memclr",false,ServiceAdapter::MemoryClear},
+    {"__aeabi_memclr4",false,ServiceAdapter::MemoryClear},{"__aeabi_memclr8",false,ServiceAdapter::MemoryClear},
+    {"_ZN2nn2sf4hipc31InitializeHipcServiceResolutionEv",true},
+    {"_ZN2nn2sf4hipc29FinalizeHipcServiceResolutionEv",false},
+    {"nndiagStartup",false},{"_ZN2nn2oe10InitializeEv",false},
+    {"_ZN2nn3aoc10InitializeEv",false},{"_ZN2nn3err26InitializeContextWriterApiEv",false},
+    {"_ZN2nn2fs24InitializeForApplicationEv",false},{"_ZN2nn4pctl10InitializeEv",false},
+    {"_ZN2nn4diag34InitializeApplicationAbortObserverEv",false},
+    {"_ZN2nn2oe16GetOperationModeEv",true},{"_ZN2nn2oe18GetPerformanceModeEv",true},
+    {"_ZN2nn2oe20GetCurrentFocusStateEv",true},
+    {"_ZN2nn2oe31EnterExitRequestHandlingSectionEv",false},
+    {"_ZN2nn2oe31LeaveExitRequestHandlingSectionEv",false},
+    {"_ZN2nn2oe25TryPopNotificationMessageEPj",true,ServiceAdapter::Out32},
+    {"_ZN2nn2oe24SetExpectedVolumeBalanceEff",false,ServiceAdapter::Float2},
+    // Reuse the native engine's documented offline telemetry adaptation: no
+    // Horizon prepo service exists on macOS and no reports are transmitted.
+    {"_ZN2nn5prepo10InitializeEv",true},
+    {"_ZN2nn5prepo28RequestImmediateTransmissionEv",true},
+    {"_ZN2nn5prepo10PlayReport4SaveEv",true,ServiceAdapter::Self},
+    {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE",true,ServiceAdapter::SelfUid},
+    {"_ZN2nn2oe18GetDesiredLanguageEv",false,ServiceAdapter::Struct8Result0},
+    {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE",false,ServiceAdapter::Struct8Result1},
+    {"_ZN2nn3hid14InitializeNpadEv",false},
+    {"_ZN2nn3hid21InitializeTouchScreenEv",false},
+    {"_ZN2nn3hid22SetSupportedNpadIdTypeEPKjj",false,ServiceAdapter::IdArray,"_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm"},
+    {"_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",false,ServiceAdapter::Int1},
+    {"_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE",false,ServiceAdapter::Int1},
+    {"_ZN2nn3hid15GetNpadStyleSetERKj",true,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid20GetNpadJoyAssignmentERKj",true,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj",true,ServiceAdapter::HidStates},
+    {"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj",true,ServiceAdapter::HidStates},
+    {"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj",true,ServiceAdapter::HidStates},
+    {"_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj",true,ServiceAdapter::HidStates},
+    {"_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj",true,ServiceAdapter::HidStates},
+    {"_ZN2nn3hid19GetTouchScreenStateILj1EEEvPNS0_16TouchScreenStateIXT_EEE",false,ServiceAdapter::TouchState,"_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE"},
+    {"_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE",true,ServiceAdapter::MotionStates},
+    {"_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",true,ServiceAdapter::HidHandles},
+    {"_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",true,ServiceAdapter::HidHandles},
+    {"_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE",false,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",false,ServiceAdapter::VibrationValue},
+    {"_ZN2nn3hid20IsVibrationPermittedEv",true},
+    {"_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi",true,ServiceAdapter::VibrationBatch},
+    {"_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj",false,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj",false,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid14DisconnectNpadERKj",false,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid21StartLrAssignmentModeEv",false},
+    {"_ZN2nn3hid20StopLrAssignmentModeEv",false},
+    {"_ZN2nn3mii8Database10InitializeEv",true,ServiceAdapter::Self},
+    {"_ZN2nn3mii8Database8FinalizeEv",false,ServiceAdapter::Self},
+    {"_ZNK2nn3mii8Database11IsAvailableEv",true,ServiceAdapter::Self},
+    {"_ZNK2nn3mii8Database14IsFullDatabaseEv",true,ServiceAdapter::Self},
+    {"_ZN2nn3mii8Database6FormatEv",true,ServiceAdapter::Self},
+    {"_ZN2nn3mii8Database9IsUpdatedEi",true,ServiceAdapter::SelfInt},
+    {"_ZNK2nn3mii8Database8GetCountEi",true,ServiceAdapter::SelfInt},
+    {"_ZN2nn3mii8Database3GetEPiPNS0_15CharInfoElementEii",true,ServiceAdapter::MiiGet},
+    {"_ZN2nn3mii8Database3GetEPiPNS0_8CharInfoEii",true,ServiceAdapter::MiiGet},
+    {"_ZNK2nn3mii8Database12BuildDefaultEPNS0_8CharInfoEi",true,ServiceAdapter::MiiDefault},
+    {"_ZNK2nn3mii8Database12UpdateLatestEPNS0_8CharInfoEi",true,ServiceAdapter::MiiDefault},
+    {"_ZN2nn3mii8Database11BuildRandomEPNS0_8CharInfoERKNS0_10RandomDescE",true,ServiceAdapter::MiiRandom},
+    {"_ZNK2nn3mii8Database8GetIndexEPiRKNS0_8CharInfoE",true,ServiceAdapter::MiiIndex},
+    {"_ZN2nn7account10InitializeEv",false},
+    {"_ZN2nn7account12GetUserCountEPi",true,ServiceAdapter::Out32},
+    {"_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE",true,ServiceAdapter::UserOpen},
+    {"_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE",true,ServiceAdapter::UserId},
+    {"_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
+    {"_ZN2nn5audio29IsValidAudioRendererParameterERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
+    {"_ZN2nn5audio36GetAudioRendererConfigWorkBufferSizeERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
+    {"_ZN2nn5audio41GetRequiredBufferSizeForPerformanceFramesERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
+    {"_ZN2nn5audio32InitializeAudioRendererParameterEPNS0_22AudioRendererParameterE",false,ServiceAdapter::AudioInit},
+    {"_ZN2nn5audio29InitializeAudioRendererConfigEPNS0_19AudioRendererConfigERKNS0_22AudioRendererParameterEPvj",true,ServiceAdapter::AudioConfig},
+    {"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvj",true,ServiceAdapter::AudioOpen,"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"},
+    {"_ZN2nn6applet23GetAppletResourceUserIdEv",false,ServiceAdapter::Struct8Result0},
+    {"_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf",false,ServiceAdapter::AudioDeviceVolume},
+    {"_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE",false,ServiceAdapter::AudioClose},
+    {"_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv",true,ServiceAdapter::AudioExecute},
+    {"_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb",false,ServiceAdapter::Int1},
+    {"_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb",false,ServiceAdapter::Int1},
+    {"_ZN2nn2oe28SetResumeNotificationEnabledEb",false,ServiceAdapter::Int1},
+    {"_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE",false,ServiceAdapter::Int1},
+    {"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi",false,ServiceAdapter::Int2},
+    {"_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE",true,ServiceAdapter::Int1},
+    {"_ZN2nn2oe16EnableScreenShotEv",false},{"_ZN2nn2oe17DisableScreenShotEv",false},
+    {"nvnBootstrapLoader",false,ServiceAdapter::NvnBootstrap},
+    {"_ZN2nn2vi10InitializeEv",false},{"_ZN2nn2vi8FinalizeEv",false},
+    {"_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE",true,ServiceAdapter::ViVsync},
+    {"_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE",true,ServiceAdapter::ViDisplay},
+    {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE",true,ServiceAdapter::ViLayer},
+    {"_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE",true,ServiceAdapter::ViWindow},
+    {"_ZN2nn2vi19SetLayerScalingModeEPNS0_5LayerENS0_11ScalingModeE",true,ServiceAdapter::ViScaling},
+    {"_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE",false,ServiceAdapter::ViReleaseDisplay},
+    {"_ZN2nn2vi12DestroyLayerEPNS0_5LayerE",false,ServiceAdapter::ViReleaseLayer},
+    {"_ZN2nv18InitializeGraphicsEPvj",false,ServiceAdapter::BufferSize2,"_ZN2nv18InitializeGraphicsEPvm"},
+    {"_ZN2nv16FinalizeGraphicsEv",false},{"_ZN2nv22DumpGraphicsMemoryInfoEv",false},
+    {"_ZN2nv21GetGraphicsMemoryInfoEPNS_10MemoryInfoE",false,ServiceAdapter::OutMemoryInfo},
+    {"_ZN2nn2fs22QueryMountRomCacheSizeEPj",true,ServiceAdapter::OutSize32,"_ZN2nn2fs22QueryMountRomCacheSizeEPm"},
+    {"_ZN2nn2fs8MountRomEPKcPvj",true,ServiceAdapter::MountRom,"_ZN2nn2fs8MountRomEPKcPvm"},
+    {"_ZN2nn2fs29QueryMountSystemDataCacheSizeEPjNS_3ncm12SystemDataIdE",true,ServiceAdapter::SystemDataSize,"_ZN2nn2fs29QueryMountSystemDataCacheSizeEPmNS_3ncm12SystemDataIdE"},
+    {"_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvj",true,ServiceAdapter::SystemDataMount,"_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm"},
+    {"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci",true,ServiceAdapter::FileOpen},
+    {"_ZN2nn2fs11GetFileSizeEPxNS0_10FileHandleE",true,ServiceAdapter::FileSize,"_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE"},
+    {"_ZN2nn2fs8ReadFileEPjNS0_10FileHandleExPvj",true,ServiceAdapter::FileRead,"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm"},
+    {"_ZN2nn2fs8ReadFileEPjNS0_10FileHandleExPvjRKNS0_10ReadOptionE",true,ServiceAdapter::FileRead,"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm"},
+    {"_ZN2nn2fs8ReadFileENS0_10FileHandleExPvj",true,ServiceAdapter::FileReadExact,"_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm"},
+    {"_ZN2nn2fs8ReadFileENS0_10FileHandleExPvjRKNS0_10ReadOptionE",true,ServiceAdapter::FileReadExact,"_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm"},
+    {"_ZN2nn2fs9CloseFileENS0_10FileHandleE",false,ServiceAdapter::FileClose},
+    {"_ZN2nn2fs10CreateFileEPKcx",true,ServiceAdapter::FileCreate,"_ZN2nn2fs10CreateFileEPKcl"},
+    {"_ZN2nn2fs9WriteFileENS0_10FileHandleExPKvjRKNS0_11WriteOptionE",true,ServiceAdapter::FileWrite,"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE"},
+    {"_ZN2nn2fs11SetFileSizeENS0_10FileHandleEx",true,ServiceAdapter::FileSetSize,"_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl"},
+    {"_ZN2nn2fs9FlushFileENS0_10FileHandleE",true,ServiceAdapter::FileFlush},
+    {"_ZN2nn2fs10DeleteFileEPKc",true,ServiceAdapter::String1},
+    {"_ZN2nn2fs15CreateDirectoryEPKc",true,ServiceAdapter::String1},
+    {"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc",true,ServiceAdapter::EntryType},
+    {"_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE",true,ServiceAdapter::StringUid},
+    {"_ZN2nn2fs7UnmountEPKc",false,ServiceAdapter::String1},
+    {"_ZN2nn2fs14CommitSaveDataEPKc",true,ServiceAdapter::String1,"_ZN2nn2fs6CommitEPKc"}
+};
+class Runtime;
+static Runtime* callback_runtime;
+class Runtime final:public Dynarmic::A32::UserCallbacks {
+    const dm_arm32_host host;std::string root;
+    std::map<u32,std::unique_ptr<Region>> regions;
+    struct TransferMemory{u32 base,size,permission;};
+    std::map<u32,TransferMemory> transfers;
+    struct StackAlias{u32 source,size;};std::map<u32,StackAlias> stack_aliases;
+    struct NativeObject{void* pointer;std::string kind;};
+    std::map<u32,NativeObject> native_objects;u32 next_object=ObjectTokenBase+16;
+    std::map<u32,u64> file_handles;
+    std::map<u32,std::array<u64,3>> user_handles;
+    std::vector<Module> modules;
+    std::unordered_map<std::string,u32> globals;
+    std::array<void*,std::size(ServiceBindings)> service_functions{};
+    std::array<bool,std::size(ServiceBindings)> service_active{};
+    struct NvnFunction{std::string name;void* pointer;bool printed=false;u64 tag=0;bool inline_state=false;unsigned cpu_map=0;u32 index=0;};std::deque<NvnFunction> nvn_functions;
+    std::array<std::atomic<NvnFunction*>,2> cpu_map_entries{};
+    const bool semaphore_handoff=getenv("DM_ARM32_CORE_SEMAPHORE") && strcmp(getenv("DM_ARM32_CORE_SEMAPHORE"),"0");
+    const bool executor_scheduler=getenv("DM_ARM32_CORE_EXECUTOR") && strcmp(getenv("DM_ARM32_CORE_EXECUTOR"),"0");
+    const bool targeted_scheduler=getenv("DM_ARM32_TARGETED_SCHEDULER") && strcmp(getenv("DM_ARM32_TARGETED_SCHEDULER"),"0");
+    const bool direct_memory=getenv("DM_ARM32_DIRECT_MEMORY") && strcmp(getenv("DM_ARM32_DIRECT_MEMORY"),"0");
+    const bool verbose_trace=getenv("DM_ARM32_TRACE")!=nullptr;
+    const u32 scalar_page_mask=getenv("DM_ARM32_PAGE_CACHE_64")?63:1023;
+    const bool profile_memory=getenv("DM_ARM32_MEMORY_PROFILE")!=nullptr;
+    const bool bound_trace_poll=!getenv("DM_ARM32_BOUND_TRACE_POLL") || strcmp(getenv("DM_ARM32_BOUND_TRACE_POLL"),"0");
+    const bool scalar_cache=!getenv("DM_ARM32_MEMORY_CACHE") || strcmp(getenv("DM_ARM32_MEMORY_CACHE"),"0");
+    const bool inline_scalar_callbacks=!getenv("DM_ARM32_INLINE_SCALAR") || strcmp(getenv("DM_ARM32_INLINE_SCALAR"),"0");
+    const bool inline_tick=!getenv("DM_ARM32_INLINE_TICK") || strcmp(getenv("DM_ARM32_INLINE_TICK"),"0");
+    const bool inline_memory=!getenv("DM_ARM32_INLINE_MEMORY") || strcmp(getenv("DM_ARM32_INLINE_MEMORY"),"0");
+    const bool native_memory=!getenv("DM_ARM32_NATIVE_MEMORY") || strcmp(getenv("DM_ARM32_NATIVE_MEMORY"),"0");
+    const bool mapping_epoch=!getenv("DM_ARM32_MAPPING_EPOCH") || strcmp(getenv("DM_ARM32_MAPPING_EPOCH"),"0");
+    const bool inline_buffer_map=!getenv("DM_ARM32_INLINE_BUFFER_MAP") || strcmp(getenv("DM_ARM32_INLINE_BUFFER_MAP"),"0");
+    const bool profile_buffer_map=getenv("DM_ARM32_BUFFER_MAP_PROFILE")!=nullptr;
+    const bool cached_cpu_maps=getenv("DM_ARM32_CACHED_CPU_MAPS") && strcmp(getenv("DM_ARM32_CACHED_CPU_MAPS"),"0");
+    const bool inline_nvn=!getenv("DM_ARM32_INLINE_NVN") || strcmp(getenv("DM_ARM32_INLINE_NVN"),"0");
+    std::array<bool,std::size(ServiceBindings)> service_printed{};std::set<u32> svc_printed;
+    struct NvnObject{std::string kind;std::vector<uint64_t> memory;};std::map<u32,NvnObject> nvn_objects;
+    u64 nvn_object_generation=1; // protected by object_mutex, including cached use
+    struct CommandCallback{u32 function=0,data=0;};std::map<u32,CommandCallback> command_callbacks;
+    Dynarmic::ExclusiveMonitor monitor{4};
+    std::unique_ptr<Dynarmic::A32::Jit> cpu,audio_cpu;std::array<std::unique_ptr<Dynarmic::A32::Jit>,2> worker_cpus;
+    u64 imported=0,cached_total=0;std::atomic<u64> ticks{0},code_reads{0},module_code_reads{0};
+    enum class Event{None,Return,Initializers,HostService,Kernel,AudioLoop};
+    struct ThreadState{
+        CoreTurnQueue::Waiter turn_waiter;
+        Dynarmic::A32::Jit* core=nullptr;unsigned core_index=0;
+        std::array<u32,16> registers{};std::array<u32,64> ext{};
+        u32 cpsr=0x10,fpscr=0,rw=0,ro=ThreadLocalBase,stack_top=StackBase+(8<<20)-0x1000;
+        std::string fault;Event event=Event::None;bool executing=false,pending_nvn=false;
+        size_t pending_service=0;u32 pending_kernel=0;u64 remaining=CpuQuantum,serial=0,last_snapshot=0;std::array<u64,2> cpu_map_calls{};unsigned call_depth=0;
+        u32 trace_poll_slices=1023;
+        struct CpuMapCache{u64 mappings=0,objects=0,reverse_mappings=0;u32 guest=0,reverse_guest=0;void* object=nullptr;const void* reverse_native=nullptr;};
+        std::array<CpuMapCache,2> cpu_maps{};
+        u64 cpu_map_hits=0,cpu_map_misses=0;
+        std::set<std::array<u32,3>> traced_waits;
+        u64 callback_reads=0,callback_writes=0,unaligned_reads=0,unaligned_writes=0,cross_page_reads=0,cross_page_writes=0,slow_accesses=0,epoch_misses=0,page_collisions=0,new_permissions=0,host_accesses=0,query_memory_calls=0,get_info_calls=0,profile_slices=0,last_memory_report=0;
+        struct ScalarPage{u64 generation=0;u32 page=0;uint8_t* data=nullptr;unsigned checked=0;};
+        std::array<ScalarPage,1024> scalar_pages{};u64 scalar_generation=0;
+    } main_thread;
+    static thread_local ThreadState* local_thread;
+    struct CoreQueue{CoreTurnQueue targeted;std::mutex mutex;std::condition_variable changed;u64 next=0,serving=0,previous_thread=UINT64_MAX;};
+    std::array<CoreQueue,3> core_queues;
+    std::array<std::unique_ptr<CoreExecutor<ThreadState>>,3> core_executors;
+    struct CoreTurn{
+        CoreQueue& queue;bool targeted;
+        CoreTurn(Runtime& r,ThreadState& state):queue(r.core_queues.at(state.core_index)),targeted(r.targeted_scheduler){
+            if(targeted)queue.targeted.acquire(state.turn_waiter,r.semaphore_handoff);
+            else{std::unique_lock lock(queue.mutex);u64 ticket=queue.next++;
+                queue.changed.wait(lock,[&]{return queue.serving==ticket;});}
+        }
+        ~CoreTurn(){
+            if(targeted)queue.targeted.release();
+            else{{std::lock_guard lock(queue.mutex);queue.serving++;}queue.changed.notify_all();}
+        }
+    };
+    GuestMemoryMutex memory_mutex;std::recursive_mutex object_mutex;
+    using DirectPages=std::array<uint8_t*,1u<<20>;
+    std::unique_ptr<DirectPages> direct_reads,direct_writes;
+    std::mutex direct_pages_mutex;std::atomic<u64> direct_generation{0};std::atomic<u64> direct_rebuilds{0};
+    // All CPUs hold the metadata read lock during Run(). After a writer, every
+    // new reader must publish/observe the refreshed tables before executing.
+    // No CPU can still be using the old epoch when that writer completes.
+    void ensure_direct_pages(){
+        if(!direct_memory)return;
+        u64 generation=memory_mutex.generation();
+        if(direct_generation.load(std::memory_order_acquire)==generation)return;
+        std::lock_guard lock(direct_pages_mutex);
+        if(direct_generation.load(std::memory_order_relaxed)==generation)return;
+        direct_reads->fill(nullptr);direct_writes->fill(nullptr);
+        for(auto& [base,owned]:regions){auto& r=*owned;
+            u64 end=u64(base)+(base==HeapBase?heap_size:r.size);
+            for(u64 page=(u64(base)+4095)&~4095ull;page+4096<=end;page+=4096){
+                auto* backing=r.data+page-base;size_t index=page>>12;
+                if(r.permission&1)(*direct_reads)[index]=backing;
+                bool writable=(r.permission&2)!=0;
+                for(auto& m:modules)if(page<u64(m.base)+m.data_start && page+4096>m.base)writable=false;
+                if(writable)(*direct_writes)[index]=backing;
+            }
+        }
+        auto exclude=[&](u32 base,u32 size,bool read,bool write){
+            for(u64 page=base;page<u64(base)+size;page+=4096){size_t i=page>>12;if(read)(*direct_reads)[i]=nullptr;if(write)(*direct_writes)[i]=nullptr;}
+        };
+        for(auto& [handle,t]:transfers)exclude(t.base,t.size,!(t.permission&1),!(t.permission&2));
+        for(auto& [destination,a]:stack_aliases)exclude(a.source,a.size,true,true);
+        ++direct_rebuilds;direct_generation.store(generation,std::memory_order_release);
+    }
+
+    const bool pause_on_fault=getenv("DM_ARM32_PAUSE_ON_FAULT")!=nullptr;
+    std::atomic<bool> paused{false};std::mutex pause_mutex;std::condition_variable pause_condition;
+    std::atomic<u64> next_thread{1};
+    std::vector<u32> free_thread_locals;u32 next_thread_local=1;
+    bool loading=true,rtld_initialized=false;
+    u32 heap_size=0;std::array<u64,4> entropy{};u32 system_resource=0,main_priority=44,main_core=0,main_handle=0x1001;u64 main_core_mask=1;
+public:
+    Runtime(std::string r,const dm_arm32_host& h):host(h),root(std::move(r)){local_thread=&main_thread;arc4random_buf(entropy.data(),sizeof(entropy));}
+    ThreadState& thread(){if(!local_thread)throw std::runtime_error("ARM32 execution context is not installed on this thread");return *local_thread;}
+    Dynarmic::A32::Jit* active_cpu(){return thread().core?thread().core:cpu.get();}
+    std::array<u32,16>& regs(){return thread().executing?active_cpu()->Regs():thread().registers;}
+    std::array<u32,64>& extregs(){return thread().executing?active_cpu()->ExtRegs():thread().ext;}
+    u32 cpsr(){return thread().executing?active_cpu()->Cpsr():thread().cpsr;}
+    u32 fpscr(){return thread().executing?active_cpu()->Fpscr():thread().fpscr;}
+    void set_cpsr(u32 value){if(thread().executing)active_cpu()->SetCpsr(value);else thread().cpsr=value;}
+    void set_fpscr(u32 value){if(thread().executing)active_cpu()->SetFpscr(value);else thread().fpscr=value;}
+    float float_arg(unsigned index){float value;u32 bits=extregs().at(index);memcpy(&value,&bits,4);return value;}
+    void halt(){if(thread().executing)active_cpu()->HaltExecution();}
+    void wait_if_paused(){if(paused.load()){std::unique_lock lock(pause_mutex);pause_condition.wait(lock,[]{return false;});}}
+    void run_slice(){
+        auto& t=thread();
+        if(executor_scheduler && t.core_index<3){core_executors.at(t.core_index)->execute(t);return;}
+        run_cpu_slice(false);
+    }
+    void run_cpu_slice(bool executor){
+        wait_if_paused();
+        auto& t=thread();std::optional<CoreTurn> turn;if(!executor && t.core_index<3)turn.emplace(*this,t);
+        // getenv serializes across native CPUs on Darwin. Diagnostics need not
+        // acquire that process-wide lock at every 1,000-instruction quantum.
+        // Check the first step, then every 1,024 steps per guest context. This
+        // still observes live DM_CTL env changes; guest clock/tick paths do not
+        // use this cadence. The opt-out exists only for controlled comparisons.
+        if((!bound_trace_poll || (t.trace_poll_slices++&1023u)==1023u) && getenv("DM_ARM32_PC_TRACE") && host.clock_ns()/10000000000ull!=t.last_snapshot){
+            t.last_snapshot=host.clock_ns()/10000000000ull;auto& r=t.registers;
+            log("ARM32 snapshot context="+std::to_string(t.serial)+" time="+std::to_string(host.clock_ns()/1000000000ull)+" pc="+hex(r[15])+" lr="+hex(r[14])+" sp="+hex(r[13]));
+            for(unsigned i=0;i<13;i++)log("ARM32 snapshot context="+std::to_string(t.serial)+" r"+std::to_string(i)+"="+hex(r[i]));
+            unsigned n=0;for(u32 off=0;off<1024 && n<12;off+=4){if(!region(r[13]+off,4))break;u32 v=read<u32>(r[13]+off);
+                for(auto& m:modules)if(v>=m.base && u64(v)<u64(m.base)+m.text){log("ARM32 snapshot stack context="+std::to_string(t.serial)+" +"+hex(off)+": "+m.name+"+"+hex(v-m.base));n++;break;}}
+        }
+        active_cpu()->Regs()=t.registers;active_cpu()->ExtRegs()=t.ext;active_cpu()->SetCpsr(t.cpsr);active_cpu()->SetFpscr(t.fpscr);active_cpu()->SetThreadRegisters(t.rw,t.ro);
+        if(t.core_index<3 && core_queues[t.core_index].previous_thread!=t.serial){active_cpu()->ClearExclusiveState();core_queues[t.core_index].previous_thread=t.serial;}
+        active_cpu()->ClearHalt();{GuestMemoryRead memory(memory_mutex);ensure_direct_pages();if(mapping_epoch)t.scalar_generation=memory_mutex.generation();else ++t.scalar_generation;t.executing=true;active_cpu()->Run();t.executing=false;}
+        t.registers=active_cpu()->Regs();t.ext=active_cpu()->ExtRegs();t.cpsr=active_cpu()->Cpsr();t.fpscr=active_cpu()->Fpscr();
+        auto tls=active_cpu()->ThreadRegisters();t.rw=tls[0];t.ro=tls[1];
+        if(profile_memory && ++t.profile_slices%1024==0){
+            u64 now=host.clock_ns();if(now-t.last_memory_report>=1000000000ull){t.last_memory_report=now;
+                log("ARM32 memory profile context="+std::to_string(t.serial)+" time_ns="+std::to_string(now)+" reads="+std::to_string(t.callback_reads)+" writes="+std::to_string(t.callback_writes)+" unaligned_reads="+std::to_string(t.unaligned_reads)+" unaligned_writes="+std::to_string(t.unaligned_writes)+" cross_page_reads="+std::to_string(t.cross_page_reads)+" cross_page_writes="+std::to_string(t.cross_page_writes)+" slow="+std::to_string(t.slow_accesses)+" epoch="+std::to_string(t.epoch_misses)+" collision="+std::to_string(t.page_collisions)+" permission="+std::to_string(t.new_permissions)+" host="+std::to_string(t.host_accesses)+" query="+std::to_string(t.query_memory_calls)+" info="+std::to_string(t.get_info_calls)+" pc="+hex(t.registers[15]));
+            }
+        }
+    }
+    void log(const std::string& s){host.log(s.c_str());}
+    static std::string hex(u64 n){std::ostringstream s;s<<"0x"<<std::hex<<n;return s.str();}
+    Region& map(u32 base,size_t size,unsigned permission,const std::string& name,uint8_t* backing=nullptr){
+        std::lock_guard<GuestMemoryMutex> lock(memory_mutex);
+        if(!size || u64(base)+size>0x100000000ull)throw std::runtime_error("invalid guest mapping");
+        for(auto& [b,r]:regions)if(u64(base)<u64(b)+r->size && u64(b)<u64(base)+size)throw std::runtime_error("overlapping guest mappings");
+        auto region=std::make_unique<Region>(base,size,permission,name,backing);auto* result=region.get();regions.emplace(base,std::move(region));return *result;
+    }
+    Region* region(u32 address,size_t length){
+        std::optional<GuestMemoryRead> lock;if(!thread().executing)lock.emplace(memory_mutex);
+        auto it=regions.upper_bound(address);if(it==regions.begin())return nullptr;--it;
+        auto* r=it->second.get();
+        size_t limit=r->base==HeapBase?heap_size:r->size;
+        return u64(address)-r->base+length<=limit?r:nullptr;
+    }
+    void transfer_access(u32 address,size_t length,bool writing){
+        for(auto& [destination,a]:stack_aliases)if(u64(address)<u64(a.source)+a.size && u64(address)+length>a.source)throw std::runtime_error("mapped-memory source permission denied at "+hex(address));
+        for(auto& [handle,t]:transfers)if(u64(address)<u64(t.base)+t.size && u64(address)+length>t.base)
+            if(!(t.permission&(writing?2:1)))throw std::runtime_error("transfer-memory owner permission denied at "+hex(address));
+    }
+    [[gnu::noinline]] uint8_t* checked_scalar_pointer(ThreadState& t,u32 address,size_t length,bool writing){
+        u32 page=address&~4095u,offset=address&4095u;unsigned access=writing?2:1;
+        auto& cached=t.scalar_pages[((page>>12)^(page>>18))&scalar_page_mask];
+        bool use=scalar_cache && t.executing && length<=4096-offset;
+        if(profile_memory){
+            ++t.slow_accesses;
+            if(!t.executing)++t.host_accesses;
+            else if(cached.generation!=t.scalar_generation)++t.epoch_misses;
+            else if(cached.page!=page)++t.page_collisions;
+            else ++t.new_permissions;
+        }
+        transfer_access(address,length,writing);auto* mapped=region(address,length);
+        if(!mapped || (writing && !loading && !(mapped->permission&2)))throw std::runtime_error(std::string(writing?"invalid guest write at ":"unmapped guest read at ")+hex(address));
+        if(writing && !loading)for(auto& m:modules)if(address>=m.base && u64(address)<u64(m.base)+m.data_start)throw std::runtime_error("write to read-only module section at "+hex(address));
+        // Permissions/loans are page-aligned. A CPU slice holds the metadata read
+        // lock throughout Run. Every completed metadata writer changes its
+        // generation, invalidating cached checks before the next CPU slice.
+        // Unchanged mappings can reuse successful checks across CPU slices.
+        // Partial mapping/module boundary pages use the ordinary checks instead.
+        bool whole=page>=mapped->base && u64(page)+4096<=u64(mapped->base)+(mapped->base==HeapBase?heap_size:mapped->size);
+        if(writing && !loading)for(auto& m:modules)if(page<m.base+m.data_start && u64(page)+4096>m.base)whole=false;
+        if(use && whole){
+            if(cached.generation!=t.scalar_generation || cached.page!=page)cached={t.scalar_generation,page,mapped->data+page-mapped->base,0};
+            cached.checked|=access;
+        }
+        return mapped->data+address-mapped->base;
+    }
+    [[gnu::always_inline]] uint8_t* scalar_pointer(ThreadState& t,u32 address,size_t length,bool writing){
+        u32 page=address&~4095u,offset=address&4095u;unsigned access=writing?2:1;
+        auto& cached=t.scalar_pages[((page>>12)^(page>>18))&scalar_page_mask];
+        if(scalar_cache && t.executing && length<=4096-offset && cached.generation==t.scalar_generation && cached.page==page && (cached.checked&access))return cached.data+offset;
+        return checked_scalar_pointer(t,address,length,writing);
+    }
+    template<class T>[[gnu::always_inline]] T scalar_read(ThreadState& t,u32 a){
+        auto* p=scalar_pointer(t,a,sizeof(T),false);
+        if(uintptr_t(p)%std::atomic_ref<T>::required_alignment==0)return std::atomic_ref<T>(*reinterpret_cast<T*>(p)).load(std::memory_order_relaxed);
+        T value;memcpy(&value,p,sizeof(value));return value;
+    }
+    template<class T>[[gnu::always_inline]] void scalar_write(ThreadState& t,u32 a,T value){
+        auto* p=scalar_pointer(t,a,sizeof(T),true);
+        if(uintptr_t(p)%std::atomic_ref<T>::required_alignment==0)std::atomic_ref<T>(*reinterpret_cast<T*>(p)).store(value,std::memory_order_relaxed);
+        else memcpy(p,&value,sizeof(value));
+    }
+    template<class T>T read(u32 a){auto& t=thread();std::optional<GuestMemoryRead> lock;if(!t.executing)lock.emplace(memory_mutex);return scalar_read<T>(t,a);}
+    template<class T>void write(u32 a,T value){auto& t=thread();std::optional<GuestMemoryRead> lock;if(!t.executing)lock.emplace(memory_mutex);scalar_write<T>(t,a,value);}
+    u32 guest_address(const void* pointer){
+        std::optional<GuestMemoryRead> lock;if(!thread().executing)lock.emplace(memory_mutex);
+        uintptr_t p=reinterpret_cast<uintptr_t>(pointer);
+        for(auto& [base,r]:regions)if(p>=uintptr_t(r->data) && p<uintptr_t(r->data)+r->size){
+            u32 address=base+(p-uintptr_t(r->data));
+            try{transfer_access(address,1,false);}catch(const std::runtime_error&){continue;}
+            if(r->permission&1)return address;
+        }
+        throw std::runtime_error("host callback pointer is not guest-backed");
+    }
+    u32 guest_call_at(u32 target,std::array<u32,4> args,std::span<const u32> stack_args={}){
+        auto& event=thread().event;
+        auto saved=regs();auto ext=extregs();auto cpsr=this->cpsr(),fpscr=this->fpscr();
+        if(!target)throw std::runtime_error("null ARM32 callback");
+        call(target,args,stack_args);u32 value=regs()[0];regs()=saved;extregs()=ext;
+        set_cpsr(cpsr);set_fpscr(fpscr);event=Event::None;return value;
+    }
+    u32 guest_callback(const char* name,std::array<u32,4> args){
+        u32 target=lookup(name);if(!target)throw std::runtime_error(std::string("ARM32 callback export missing: ")+name);
+        return guest_call_at(target,args);
+    }
+    u32 original_export(const char* name){
+        for(auto& m:modules)for(auto& s:m.symbols)if(s.section && s.name==name)return m.base+s.value;
+        throw std::runtime_error(std::string("original ARM32 export missing: ")+name);
+    }
+    static void command_memory_callback(NVNcommandBuffer* buffer,NVNcommandBufferMemoryEvent event,size_t size,void* user){
+        auto& runtime=*static_cast<Runtime*>(user);u32 guest=runtime.nvn_guest_object(buffer);
+        CommandCallback callback;{std::lock_guard<std::recursive_mutex> lock(runtime.object_mutex);callback=runtime.command_callbacks.at(guest);}
+        if(size>UINT32_MAX)throw std::runtime_error("ARM32 command callback size exceeds ABI");
+        runtime.guest_call_at(callback.function,{guest,u32(event),u32(size),callback.data});
+    }
+    static void foreign_thread_entry(u64 entry,u64 argument,u64 stack){callback_runtime->worker(entry,argument,stack);}
+    void worker(u64 entry,u64 argument,u64 stack){
+        ThreadState state;state.serial=next_thread.fetch_add(1);state.stack_top=stack;u32 slot;
+        {
+            std::lock_guard<GuestMemoryMutex> lock(memory_mutex);
+            if(free_thread_locals.empty())slot=next_thread_local++;else{slot=free_thread_locals.back();free_thread_locals.pop_back();}
+            if(slot>=4096)throw std::runtime_error("ARM32 thread-local region space exhausted");
+            state.ro=ThreadLocalBase+slot*4096;map(state.ro,4096,3,"thread local region");
+        }
+        if(audio_cpu && argument==audio.thread_type){state.core=audio_cpu.get();state.core_index=3;}
+        else{u64 native[32]{};if(host.thread_svc && host.thread_svc(0x10,native))state.core_index=native[0];
+            if(state.core_index>=3)throw std::runtime_error("invalid ARM32 guest CPU index");
+            state.core=state.core_index?worker_cpus[state.core_index-1].get():cpu.get();
+            if(!state.core)throw std::runtime_error("ARM32 guest CPU is unavailable");}
+        local_thread=&state;
+        struct Cleanup{Runtime& runtime;u32 slot;~Cleanup(){
+            std::lock_guard<GuestMemoryMutex> lock(runtime.memory_mutex);
+            runtime.regions.erase(ThreadLocalBase+slot*4096);runtime.free_thread_locals.push_back(slot);local_thread=nullptr;
+        }} cleanup{*this,slot};
+        log("ARM32 worker starts: entry="+hex(entry)+" stack="+hex(stack)+" context="+std::to_string(state.serial)+" virtual CPU="+std::to_string(state.core_index));
+        try{call(entry,{u32(argument),0,0,0});}
+        catch(const std::exception& e){log(std::string("[RED] ARM32 worker failed: ")+e.what());wait_if_paused();std::_Exit(1);}
+    }
+    static u32 event_create(void* ev,int clear,int signaled){
+        return callback_runtime->guest_callback("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb",{callback_runtime->guest_address(ev),u32(clear),u32(signaled),0});
+    }
+    static u32 event_writable(const void* ev){
+        return callback_runtime->guest_callback("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE",{callback_runtime->guest_address(ev),0,0,0});
+    }
+    u32 object_token(void* value,const std::string& kind){
+        std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        if(!value)return 0;
+        for(auto& [token,o]:native_objects)if(o.pointer==value && o.kind==kind)return token;
+        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 native-object token space exhausted");
+        u32 token=next_object;next_object+=16;native_objects.emplace(token,NativeObject{value,kind});return token;
+    }
+    void* native_object(u32 token,const std::string& kind){
+        std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        auto it=native_objects.find(token);
+        if(it==native_objects.end() || it->second.kind!=kind)throw std::runtime_error("invalid ARM32 native object: "+kind+" "+hex(token));
+        return it->second.pointer;
+    }
+    void* pointer(u32 address,size_t length,bool writable){
+        std::optional<GuestMemoryRead> lock;if(!thread().executing)lock.emplace(memory_mutex);
+        if(!address && !length)return nullptr;
+        transfer_access(address,length,writable);
+        auto* r=region(address,length);
+        if(!r || (writable && !(r->permission&2)))throw std::runtime_error("invalid ARM32 host-adapter buffer at "+hex(address));
+        if(writable)for(auto& m:modules)if(u64(address)<u64(m.base)+m.data_start && u64(address)+length>m.base)throw std::runtime_error("host-adapter write to read-only module");
+        return r->data+(address-r->base);
+    }
+    std::string string(u32 a){std::string s;for(size_t n=0;n<(1<<20);n++){char c=read<char>(a+n);if(!c)return s;s+=c;}throw std::runtime_error("unterminated guest string");}
+    void dump_fault_memory(){
+        const char* destination=getenv("DM_ARM32_FAULT_DIR");if(!destination || !*destination)return;
+        // Opt-in local RAM snapshots for pointer provenance. These are game data,
+        // never source fixtures: keep them beside the user's original inputs.
+        GuestMemoryRead metadata(memory_mutex);std::filesystem::create_directories(destination);
+        std::set<u32> saved;std::vector<u32> todo;
+        auto add=[&](u32 address){u32 page=address&~4095u;if(address>=HeapBase && address<ReturnPC && saved.size()<64 && saved.insert(page).second && region(page,4096))todo.push_back(page);};
+        for(auto value:regs())add(value);
+        for(size_t i=0;i<todo.size();i++){
+            u32 page=todo[i];auto* memory=region(page,4096);std::array<uint8_t,4096> bytes{};memcpy(bytes.data(),memory->data+page-memory->base,4096);
+            std::ofstream f(std::filesystem::path(destination)/(hex(page)+".ram"),std::ios::binary);f.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            // Follow the stack's first-level pointers only; bounded local dumps.
+            if(page==(regs()[13]&~4095u))for(size_t off=regs()[13]-page;off+4<=bytes.size();off+=4){u32 value;memcpy(&value,bytes.data()+off,4);add(value);}
+        }
+        log("ARM32 local fault RAM snapshot: "+std::string(destination));
+    }
+    void fail(const std::string& message){
+        auto& fault=thread().fault;
+        if(fault.empty()){
+            fault=message;
+            // Diagnostic stop, like pausing guest threads in a debugger: queued
+            // Metal work and the native UI can complete; no failing call resumes.
+            if(pause_on_fault && !paused.exchange(true))log("[RED] ARM32 paused on fault: "+message+" (native UI remains available)");
+            if(cpu){auto& r=regs();log("ARM32 fault state pc="+hex(r[15])+" lr="+hex(r[14])+" sp="+hex(r[13]));
+                for(unsigned i=0;i<13;i++)log("r"+std::to_string(i)+"="+hex(r[i]));
+                for(unsigned i=0;i<8;i++)log("s"+std::to_string(i)+"="+hex(extregs()[i]));
+                try{dump_fault_memory();}catch(const std::exception& e){log(std::string("ARM32 fault RAM snapshot failed: ")+e.what());}
+                unsigned printed=0;
+                for(u32 off=0;off<2048 && printed<32;off+=4){
+                    auto* stack=region(r[13]+off,4);if(!stack)break;u32 value;memcpy(&value,stack->data+r[13]+off-stack->base,4);
+                    for(auto& m:modules)if(value>=m.base && u64(value)<u64(m.base)+m.text){log("ARM32 fault stack +"+hex(off)+": "+m.name+"+"+hex(value-m.base));printed++;break;}
+                }}
+        }
+        if(cpu)halt();
+    }
+    u32 lookup(const std::string& name,const Module* local=nullptr){
+        auto it=globals.find(name);return it==globals.end()?0:it->second;
+    }
+    void load_modules(){
+        std::ifstream npdm_file(root+"/main.npdm",std::ios::binary);
+        if(npdm_file){auto npdm=file(root+"/main.npdm");if(npdm.size()<0x20 || memcmp(npdm.data(),"META",4) || (npdm[12]&15)!=4)throw std::runtime_error("runtime supports ARM32 address space without alias only");memcpy(&system_resource,npdm.data()+0x14,4);main_priority=(uint8_t)npdm[14];}
+
+        std::ifstream list(root+"/modules.tsv");if(!list)throw std::runtime_error("missing ARM32 module manifest");
+        std::string line;
+        while(std::getline(list,line)){
+            if(line.empty()||line[0]=='#')continue;
+            std::istringstream in(line);Module m{};u64 base,text,data,bss;
+            if(!(in>>m.name>>base>>text>>data>>bss>>m.image_hash>>m.object_hash)||m.name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=std::string::npos)throw std::runtime_error("invalid module manifest");
+            if(base>UINT32_MAX||text>UINT32_MAX||data>UINT32_MAX)throw std::runtime_error("module layout exceeds ARM32");
+            in>>m.expected_blocks;cached_total+=m.expected_blocks;
+            m.base=base;m.text=text;m.data_start=data;m.bss=bss;
+            if(m.image_hash.size()!=64||m.object_hash.size()!=64||sha256(root+"/"+m.name+".image")!=m.image_hash||sha256(root+"/"+m.name+".a32obj")!=m.object_hash)throw std::runtime_error("ARM32 module/cache hash mismatch: "+m.name);
+            auto image=file(root+"/"+m.name+".image");m.image_size=image.size();
+            if(m.name=="sdk" && host.sdk_image)host.sdk_image(image.data(),image.size());
+            if(m.text>m.data_start||m.data_start>image.size())throw std::runtime_error("invalid module sections");
+            m.memory=&map(m.base,image.size()+m.bss,7,m.name);memcpy(m.memory->data,image.data(),image.size());
+            u32 mod0=read<u32>(m.base+4);if(read<u32>(m.base+mod0)!=0x30444f4d)throw std::runtime_error("missing MOD0");
+            u64 dyn=u64(m.base)+mod0+read<int32_t>(m.base+mod0+4);
+            for(size_t i=0;i<4096;i++,dyn+=8){u32 tag=read<u32>(dyn);if(!tag)break;m.dynamic[tag]=read<u32>(dyn+4);if(i==4095)throw std::runtime_error("unterminated dynamic table");}
+            if(m.dynamic[11]!=16 || !m.dynamic[4] || !m.dynamic[6] || !m.dynamic[5])throw std::runtime_error("invalid ELF32 dynamic metadata");
+            u32 count=read<u32>(m.base+m.dynamic[4]+4);if(count>image.size()/16)throw std::runtime_error("invalid ELF32 symbol count");
+            for(u32 i=0;i<count;i++){u32 at=m.base+m.dynamic[6]+16*i;Module::Symbol s;u32 name=read<u32>(at);s.value=read<u32>(at+4);s.size=read<u32>(at+8);s.info=read<uint8_t>(at+12);s.other=read<uint8_t>(at+13);s.section=read<uint16_t>(at+14);s.name=string(m.base+m.dynamic[5]+name);m.symbols.push_back(std::move(s));}
+            modules.push_back(std::move(m));
+        }
+        if(modules.empty())throw std::runtime_error("empty module manifest");
+        std::set<std::string> strong;
+        for(auto& m:modules)for(auto& symbol:m.symbols)if(symbol.section && (symbol.info>>4)!=0){
+            if((symbol.info>>4)==2){globals.emplace(symbol.name,m.base+symbol.value);}
+            else if(strong.insert(symbol.name).second)globals[symbol.name]=m.base+symbol.value;
+        }
+        for(size_t i=0;i<std::size(ServiceBindings);i++) {
+            auto& binding=ServiceBindings[i];
+            bool original=binding.adapter==ServiceAdapter::AudioWorkSize || binding.adapter==ServiceAdapter::AudioOpen || binding.adapter==ServiceAdapter::AudioInit || binding.adapter==ServiceAdapter::AudioConfig || binding.adapter==ServiceAdapter::AudioClose || binding.adapter==ServiceAdapter::AudioExecute;
+            bool memory=binding.adapter>=ServiceAdapter::MemoryCopy;
+            if(memory && !native_memory)continue;
+            if(globals.count(binding.name)){
+                auto fn=host.forced_symbol?host.forced_symbol(binding.native_name?binding.native_name:binding.name):nullptr;
+                if(!fn && !original && !memory)continue;
+                service_functions[i]=fn;service_active[i]=true;globals[binding.name]=ReturnPC+0x100+8*i;
+                log(std::string("ARM32 service adapter: ")+binding.name);
+            }
+        }
+        for(auto& m:modules){u64 count=0;for(auto [start,length]:{std::pair{m.dynamic[17],m.dynamic[18]},std::pair{m.dynamic[23],m.dynamic[2]}}){
+            if(length%8)throw std::runtime_error("invalid ELF32 relocation table");
+            for(u32 at=start;at<start+length;at+=8){u32 dest=m.base+read<u32>(m.base+at),info=read<u32>(m.base+at+4),type=info&255,index=info>>8,A=read<u32>(dest),value=0;
+                if(type==0)continue;
+                if(type==23)value=m.base+A;
+                else if(type==2||type==21||type==22){if(index>=m.symbols.size())throw std::runtime_error("bad relocation symbol index");auto& s=m.symbols[index];
+                    u32 S=(s.section && ((s.info>>4)==0 || (s.other&3)!=0))?m.base+s.value:lookup(s.name);
+                    if(!S && (s.info>>4)!=2)throw std::runtime_error("unresolved ARM32 import "+s.name);
+                    value=type==2?S+A:S;
+                }else throw std::runtime_error("unsupported ARM32 relocation "+std::to_string(type));
+                write(dest,value);count++;
+            }
+        }log(m.name+": applied "+std::to_string(count)+" ELF32 relocations");}
+    }
+    void make_cpu(){
+        log(std::string("ARM32 core scheduler: ")+(targeted_scheduler?(semaphore_handoff?"targeted semaphore FIFO":"targeted condition FIFO"):"broadcast ticket FIFO")+"; instruction quantum="+std::to_string(CpuQuantum));
+        auto& stack=map(StackBase,8<<20,3,"main stack");(void)stack;
+        map(ThreadLocalBase,4096,3,"main thread local region");
+        map(ObjectTokenBase,65536,1,"native object tokens");
+        map(NvnCallBase,65536,5,"NVN call adapters");
+        auto& trampoline=map(ReturnPC,4096,5,"host return callbacks");
+        for(unsigned i=0;i<4;i++){u32 code[]={0xefffff00u+i,0xe12fff1e};memcpy(trampoline.data+i*16,code,8);}
+        for(size_t i=0;i<service_functions.size();i++)if(service_active[i]) {
+            u32 code[]={0xefff0100u+u32(i),0xe12fff1e};memcpy(trampoline.data+0x100+8*i,code,8);
+        }
+        Dynarmic::A32::UserConfig conf{};conf.callbacks=this;conf.global_monitor=&monitor;
+        if(direct_memory){
+            direct_reads=std::make_unique<DirectPages>();direct_writes=std::make_unique<DirectPages>();
+            conf.callback_read_pages=direct_reads.get();conf.callback_write_pages=direct_writes.get();
+            log("ARM32 checked direct-memory trampolines enabled; original offline blocks reused");
+        }
+
+        conf.coprocessor_mask=(1<<10)|(1<<11)|(1<<15);conf.code_cache_size=128<<20;
+        cpu=std::make_unique<Dynarmic::A32::Jit>(conf);main_thread.core=cpu.get();main_thread.rw=0;main_thread.ro=ThreadLocalBase;
+        for(auto& m:modules)import(m.name);
+        if(host.thread_backend)for(unsigned index=1;index<3;index++){
+            conf.processor_id=index;worker_cpus[index-1]=std::make_unique<Dynarmic::A32::Jit>(conf);
+            for(auto& m:modules)import(m.name,worker_cpus[index-1].get());
+            log("ARM32 guest virtual CPU "+std::to_string(index)+" ready with reused cached blocks");
+        }
+        if(host.pcm_open){
+            conf.processor_id=3;audio_cpu=std::make_unique<Dynarmic::A32::Jit>(conf);
+            for(auto& m:modules){if(sha256(root+"/"+m.name+".a32obj")!=m.object_hash)throw std::runtime_error("ARM32 audio core cache hash mismatch");import(m.name,audio_cpu.get());}
+            log("ARM32 audio core ready: original cached blocks reused on its own virtual CPU");
+        }
+        loading=false;
+    }
+    void import(const std::string& name,Dynarmic::A32::Jit* secondary=nullptr){
+        std::ifstream f(root+"/"+name+".a32obj",std::ios::binary);char magic[8];if(!f.read(magic,8)||memcmp(magic,"NXA32OB1",8)||number(f)!=1)throw std::runtime_error("invalid cached ARM32 object");
+        u64 n=0;
+        while(f.peek()!=EOF){Dynarmic::A32::OfflineBlock block;block.descriptor=number(f);block.end_descriptor=number(f);u64 size=number(f),rels=number(f),links=number(f);
+            if(size>4<<20||rels>1<<20||links>1<<20)throw std::runtime_error("oversized cache record");
+            block.code.resize(size);if(!f.read((char*)block.code.data(),size))throw std::runtime_error("truncated cached code");
+            for(u64 i=0;i<rels;i++){auto off=number(f),target=number(f);if(target>=40)throw std::runtime_error("invalid runtime relocation target");block.relocations.push_back({(int64_t)off,(u32)target});}
+            for(u64 i=0;i<links;i++){Dynarmic::A32::OfflineBlock::Link link;link.descriptor=number(f);u64 count=number(f);if(count>1<<20)throw std::runtime_error("invalid block-link count");for(u64 j=0;j<count;j++){auto off=number(f),type=number(f);if(type>1)throw std::runtime_error("invalid block relocation type");link.relocations.push_back({(int64_t)off,(u32)type});}block.links.push_back(std::move(link));}
+            (secondary?secondary:cpu.get())->ImportBlock(block);n++;if(!secondary && cached_total && n%8192==0)host.progress("Linking cached ARM32 blocks",imported+n,cached_total);
+        }
+        for(auto& m:modules)if(m.name==name && m.expected_blocks && m.expected_blocks!=n)throw std::runtime_error("cached block count differs from manifest");
+        if(!secondary)imported+=n;log(name+": linked "+std::to_string(n)+" cached blocks"+(secondary?" (secondary CPU)":""));
+    }
+    void prepare(){load_modules();make_cpu();log("ARM32 runtime ready: "+std::to_string(imported)+" cached blocks, no recompilation");}
+    void call(u32 address,std::array<u32,4> args={},std::span<const u32> stack_args={}){
+        auto& t=thread();auto& call_depth=t.call_depth;auto& fault=t.fault;auto& event=t.event;
+        auto& remaining=t.remaining;auto& pending_service=t.pending_service;auto& pending_nvn=t.pending_nvn;
+        u32 stack_top=call_depth?regs()[13]-0x100:t.stack_top;
+        struct Depth {unsigned& n;Depth(unsigned& v):n(v){n++;}~Depth(){n--;}} depth(call_depth);
+        auto& r=regs();r.fill(0);r[13]=stack_top;r[14]=ReturnPC;r[15]=address&~1u;
+        for(int i=0;i<4;i++)r[i]=args[i];set_cpsr(0x10|(address&1?0x20:0));set_fpscr(0);
+        if(stack_args.size()>32)throw std::runtime_error("ARM32 callback stack arguments exceed reserved space");
+        for(size_t i=0;i<stack_args.size();i++)write<u32>(stack_top+4*i,stack_args[i]);
+        event=Event::None;
+        for(;;){
+            if(!fault.empty())throw std::runtime_error(fault);
+            remaining=CpuQuantum;run_slice();
+            if(!fault.empty())throw std::runtime_error(fault);
+            if(event==Event::Return)return;
+            if(event==Event::AudioLoop){event=Event::None;audio_loop();continue;}
+            if(event==Event::Kernel){event=Event::None;dispatch_svc(t.pending_kernel);continue;}
+            if(event==Event::HostService){event=Event::None;if(pending_nvn)invoke_nvn(pending_service);else invoke_service(pending_service);continue;}
+            if(event==Event::Initializers){
+                auto saved=regs();auto ext=extregs();auto cpsr=this->cpsr(),fpscr=this->fpscr();event=Event::None;
+                for(auto& m:modules)if(m.dynamic[12]){log(m.name+": DT_INIT");call(m.base+m.dynamic[12]);}
+                regs()=saved;extregs()=ext;set_cpsr(cpsr);set_fpscr(fpscr);event=Event::None;
+            }
+        }
+    }
+    void boot(){
+        callback_runtime=this;
+        if(cached_cpu_maps)log("ARM32 cached CPU-map conversions enabled; native queries and mapping/object invalidation retained");
+        if(executor_scheduler){
+            for(auto& executor:core_executors)executor=std::make_unique<CoreExecutor<ThreadState>>([this](ThreadState& state){
+                auto* previous=local_thread;local_thread=&state;state.remaining=CpuQuantum;
+                try{run_cpu_slice(true);}catch(...){state.executing=false;local_thread=previous;throw;}
+                local_thread=previous;
+                return state.event!=Event::None || !state.fault.empty();
+            });
+            log("ARM32 CPU execution: cooperative core executors; native services stay on their submitting threads");
+        }
+        if(host.init_thread){main_handle=host.init_thread();u64 regs[32]={main_handle,main_priority};if(host.thread_svc)host.thread_svc(0x0d,regs);}
+        if(host.system_event_backend)host.system_event_backend(event_create,event_writable);
+        if(host.thread_backend)host.thread_backend(foreign_thread_entry);
+        u32 start=lookup("_ZN2nn4init5StartEjjPFvvES2_");if(!start)throw std::runtime_error("SDK has no supported ARM32 Start ABI");log("Entering original ARM32 nn::init::Start");call(start,{main_handle,0,CallbackA,CallbackB});log("ARM32 Start returned r0="+hex(regs()[0]));}
+    std::optional<u32> MemoryReadCode(u32 a)override{
+        code_reads++;try{for(auto& m:modules)if(a>=m.base && u64(a)+4<=u64(m.base)+m.text){module_code_reads++;return read<u32>(a);}
+            if(a>=NvnCallBase && u64(a)+4<=u64(NvnCallBase)+65536)return read<u32>(a);
+            if(a>=ReturnPC && u64(a)+4<=u64(ReturnPC)+4096)return read<u32>(a);
+        }catch(const std::exception& e){fail(e.what());}return std::nullopt;
+    }
+// CPU callbacks already hold the mapping read lock. Keep their hot path
+// in the callback and reuse one thread lookup, instead of rebuilding optional
+// lock state or looking up TLS again in a second out-of-line function.
+#define READ(N,T) T MemoryRead##N(u32 a)override{try{auto& t=thread();if(profile_memory){++t.callback_reads;t.unaligned_reads+=(a&(sizeof(T)-1))!=0;t.cross_page_reads+=(a&4095u)+sizeof(T)>4096;}return inline_scalar_callbacks && t.executing?scalar_read<T>(t,a):read<T>(a);}catch(const std::exception& e){fail(e.what());return 0;}}
+    READ(8,uint8_t) READ(16,uint16_t) READ(32,uint32_t) READ(64,uint64_t)
+#undef READ
+#define WRITE(N,T) void MemoryWrite##N(u32 a,T v)override{try{auto& t=thread();if(profile_memory){++t.callback_writes;t.unaligned_writes+=(a&(sizeof(T)-1))!=0;t.cross_page_writes+=(a&4095u)+sizeof(T)>4096;}if(!t.fault.empty())return;if(inline_scalar_callbacks && t.executing)scalar_write<T>(t,a,v);else write(a,v);}catch(const std::exception& e){fail(e.what());}} \
+    bool MemoryWriteExclusive##N(u32 a,T v,T expected)override{try{auto* p=static_cast<T*>(pointer(a,sizeof(T),true));if(uintptr_t(p)%alignof(T))throw std::runtime_error("unaligned ARM32 exclusive access");std::atomic_ref<T> value(*p);return value.compare_exchange_strong(expected,v);}catch(const std::exception& e){fail(e.what());return false;}}
+    WRITE(8,uint8_t) WRITE(16,uint16_t) WRITE(32,uint32_t) WRITE(64,uint64_t)
+#undef WRITE
+    void InterpreterFallback(u32 pc,size_t)override{fail("Interpreter fallback required at "+hex(pc));}
+    void ExceptionRaised(u32 pc,Dynarmic::A32::Exception e)override{fail("ARM32 exception "+std::to_string(int(e))+" at "+hex(pc));}
+    void AddTicks(u64 n)override{ticks+=n;auto& remaining=thread().remaining;remaining=n>=remaining?0:remaining-n;}
+    u64 GetTicksRemaining()override{return thread().remaining;}
+    u64 GetCNTPCT()override{return host.clock_ns()*12/625;}
+    static constexpr u64 nvn_tag(std::string_view name){u64 tag=14695981039346656037ull;for(unsigned char c:name){tag^=c;tag*=1099511628211ull;}return tag;}
+    static bool nvn_inline_state(std::string_view name){
+        // These native implementations only read/write CPU state records. They
+        // neither change guest mappings, wait for GPU work nor call guest code.
+        // Command-buffer operations retain deferred dispatch: recording can call
+        // the game's memory callback and must be allowed to reenter the CPU.
+        for(auto prefix:{"nvnVertexAttribState","nvnVertexStreamState","nvnBlendState","nvnColorState","nvnChannelMaskState","nvnPolygonState","nvnDepthStencilState","nvnMultisampleState","nvnTextureView"})if(name.starts_with(prefix))return true;
+        return false;
+    }
+    u32 nvn_function(const std::string& name,void* function){
+        std::lock_guard<GuestMemoryMutex> memory_lock(memory_mutex);std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        if(!function)return 0;
+        for(size_t i=0;i<nvn_functions.size();i++)if(nvn_functions[i].name==name)return NvnCallBase+8*i;
+        if(nvn_functions.size()>=8192)throw std::runtime_error("ARM32 NVN function table exhausted");
+        u32 index=nvn_functions.size();unsigned cpu_map=name=="nvnMemoryPoolMap"?1:name=="nvnBufferMap"?2:0;
+        // BufferMap/MemoryPoolMap return existing CPU-accessible backing; neither
+        // maps guest memory, synchronizes the GPU, or invokes guest callbacks.
+        nvn_functions.push_back({name,function,false,nvn_tag(name),nvn_inline_state(name)||(inline_buffer_map && cpu_map),cpu_map,index});
+        if(cpu_map && profile_buffer_map)log("ARM32 CPU map name="+name+" trampoline="+hex(NvnCallBase+8*index)+" inline="+std::to_string(inline_buffer_map));
+        u32 code[]={0xeffe0000u+index,0xe12fff1e};
+        memcpy(regions.at(NvnCallBase)->data+8*index,code,8);
+        // Entries never move or disappear; publish only after the trampoline and
+        // immutable binding are complete. The map fast path need not inspect a
+        // concurrently growing deque or acquire its lookup lock on every SVC.
+        if(cpu_map)cpu_map_entries[cpu_map-1].store(&nvn_functions.back(),std::memory_order_release);
+        return NvnCallBase+8*index;
+    }
+    void* nvn_object(u32 guest,const std::string& kind,size_t size,bool create=false){
+        if(!guest)return nullptr;
+        // The host's tex_t fits the smallest NVNtexture (0x80). Keep its opaque
+        // representation in guest backing: games copy and compare whole texture
+        // objects by value, including a zero-initialized destination before use.
+        if(kind=="texture")return pointer(guest,0x80,true);
+        if(kind=="sampler")return pointer(guest,0x30,true);
+        pointer(guest,4,true);std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=nvn_objects.find(guest);
+        if(create)++nvn_object_generation;
+        if(it==nvn_objects.end()){
+            if(!create)throw std::runtime_error("ARM32 NVN object not initialized: "+kind);
+            it=nvn_objects.emplace(guest,NvnObject{kind,std::vector<uint64_t>((size+7)/8)}).first;
+        }
+        // Initialize/SetDefaults starts a new opaque object's lifetime. Stack and
+        // allocator storage can have held any finalized NVN object before it.
+        if(it->second.kind!=kind && create)
+            it->second=NvnObject{kind,std::vector<uint64_t>((size+7)/8)};
+        if(it->second.kind!=kind)throw std::runtime_error("ARM32 NVN object type mismatch: expected "+kind+", found "+it->second.kind);
+        return it->second.memory.data();
+    }
+    template<class T>T* nvn_typed(u32 address,const char* kind,bool create=false){return static_cast<T*>(nvn_object(address,kind,sizeof(T),create));}
+    struct CpuMapMutation {
+        // Pool/buffer Initialize, Finalize and MapVirtual cannot change native
+        // backing while a cached map query uses it. These adapters do not call
+        // guest code. Acquire metadata before the registry, as CPU readers do.
+        std::optional<GuestMemoryRead> metadata;
+        std::unique_lock<std::recursive_mutex> objects;
+        CpuMapMutation(Runtime& r):objects(r.object_mutex,std::defer_lock){
+            if(r.cached_cpu_maps){if(!r.thread().executing)metadata.emplace(r.memory_mutex);objects.lock();}
+        }
+    };
+    void profile_cpu_map(unsigned kind){
+        auto& t=thread();
+        if(profile_buffer_map && ++t.cpu_map_calls[kind-1]%65536==0)
+            log(std::string("ARM32 CPU map profile function=")+(kind==1?"nvnMemoryPoolMap":"nvnBufferMap")+" context="+std::to_string(t.serial)+" calls="+std::to_string(t.cpu_map_calls[kind-1])+" time_ns="+std::to_string(host.clock_ns())+" lr="+hex(regs()[14]));
+    }
+    void invoke_cached_cpu_map(NvnFunction& entry){
+        auto& t=thread();auto& r=regs();auto& cache=t.cpu_maps.at(entry.cpu_map-1);
+        // This entry is only used inside Run, with its metadata read lock held.
+        // Keep the registry guard through the native query and reverse lookup:
+        // a Finalize/reinitialize cannot retire cached object storage in use.
+        std::lock_guard<std::recursive_mutex> objects(object_mutex);
+        if(verbose_trace || !entry.printed){entry.printed=true;log("ARM32 NVN -> Metal "+entry.name);}
+        u64 mappings=memory_mutex.generation();
+        if(cache.mappings!=mappings || cache.objects!=nvn_object_generation || cache.guest!=r[0]){
+            const char* kind=entry.cpu_map==1?"memory pool":"buffer";
+            void* object=nvn_object(r[0],kind,entry.cpu_map==1?sizeof(NVNmemoryPool):sizeof(NVNbuffer));
+            cache={mappings,nvn_object_generation,0,r[0],0,object,nullptr};
+            if(profile_buffer_map)++t.cpu_map_misses;
+        }else if(profile_buffer_map)++t.cpu_map_hits;
+        // The native query is never cached: CPU_NO_ACCESS, changed storage and
+        // NULL still take effect immediately. Only validated conversions repeat.
+        void* value=entry.cpu_map==1
+            ?reinterpret_cast<NVNT_nvnMemoryPoolMap>(entry.pointer)(static_cast<NVNmemoryPool*>(cache.object))
+            :reinterpret_cast<NVNT_nvnBufferMap>(entry.pointer)(static_cast<NVNbuffer*>(cache.object));
+        if(!value){r[0]=0;return;}
+        if(cache.reverse_mappings!=mappings || cache.reverse_native!=value){
+            u32 guest=guest_address(value); // retains readable/loan/transfer checks
+            cache.reverse_native=value;cache.reverse_guest=guest;cache.reverse_mappings=mappings;
+        }
+        r[0]=cache.reverse_guest;
+    }
+    u32 nvn_guest_object(const void* pointer){
+        std::lock_guard<std::recursive_mutex> lock(object_mutex);
+        if(!pointer)return 0;
+        for(auto& [address,object]:nvn_objects)if(object.memory.data()==pointer)return address;
+        throw std::runtime_error("NVN returned an unregistered native object");
+    }
+    void invoke_nvn(size_t index){
+        auto& r=regs();const NvnFunction* entry;bool report;
+        {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto& stored=nvn_functions.at(index);entry=&stored;report=verbose_trace||!stored.printed;stored.printed=true;}
+        // deque append preserves references; names and targets are immutable.
+        // Avoid copying/allocating the function name on every graphics call.
+        auto fn=entry->pointer;auto& name=entry->name;u64 tag=entry->tag;
+        if(report)log("ARM32 NVN -> Metal "+name);
+        try{
+            if(name=="nvnDeviceGetProcAddress"){
+                auto text=string(r[1]);auto* device=nvn_object(r[0],"device",0x3000);
+                r[0]=nvn_function(text,reinterpret_cast<void*(*)(const void*,const char*)>(fn)(device,text.c_str()));
+            }else if(name=="nvnDeviceBuilderSetDefaults"){
+                auto* builder=nvn_object(r[0],"device builder",64,true);reinterpret_cast<void(*)(void*)>(fn)(builder);
+            }else if(name=="nvnDeviceBuilderSetFlags"){
+                reinterpret_cast<void(*)(void*,int)>(fn)(nvn_object(r[0],"device builder",64),r[1]);
+            }else if(name=="nvnDeviceInitialize"){
+                auto* device=nvn_object(r[0],"device",0x3000,true);auto* builder=nvn_object(r[1],"device builder",64);
+                r[0]=reinterpret_cast<uint8_t(*)(void*,const void*)>(fn)(device,builder);
+            }else if(name=="nvnDeviceGetInteger"){
+                auto* device=nvn_object(r[0],"device",0x3000);auto* out=pointer(r[2],4,true);
+                reinterpret_cast<void(*)(const void*,int,void*)>(fn)(device,r[1],out);
+            }else if(name=="nvnDeviceSetWindowOriginMode" || name=="nvnDeviceSetDepthMode"){
+                reinterpret_cast<void(*)(void*,int)>(fn)(nvn_object(r[0],"device",0x3000),r[1]);
+            }else if(name=="nvnDeviceSetDebugLabel"){
+                auto label=string(r[1]);reinterpret_cast<void(*)(void*,const char*)>(fn)(nvn_object(r[0],"device",0x3000),label.c_str());
+            }else if(name=="nvnDeviceFinalize"){
+                u32 guest=r[0];reinterpret_cast<void(*)(void*)>(fn)(nvn_object(guest,"device",0x3000));{std::lock_guard<std::recursive_mutex> lock(object_mutex);nvn_objects.erase(guest);++nvn_object_generation;}
+            }else {
+#include "nvn_adapters.inc"
+                throw std::runtime_error("ARM32 NVN adapter not implemented: "+name);
+            }
+        }catch(const std::exception& e){fail(e.what());}
+    }
+    // Native callbacks run with the translation core stopped, so a later host
+    // allocator callback can enter guest code without recursively calling Jit::Run.
+    #include "audio_adapters.inc"
+    bool memory_service(size_t i){
+        auto& r=regs();auto kind=ServiceBindings[i].adapter;
+        // AEABI set orders its length before its fill byte; C memset orders
+        // them oppositely. Keep the guest destination in r0, never a host pointer.
+        bool copy=kind==ServiceAdapter::MemoryCopy || kind==ServiceAdapter::MemoryMove;
+        u32 size=(copy || kind==ServiceAdapter::MemorySet)?r[2]:r[1];
+        if(!size)return true;
+        int value=kind==ServiceAdapter::MemoryClear?0:kind==ServiceAdapter::AeabiSet?r[2]:r[1];
+        std::optional<GuestMemoryRead> metadata;if(!thread().executing)metadata.emplace(memory_mutex);
+        void* dst;void* src=nullptr;
+        try{dst=pointer(r[0],size,true);if(copy)src=pointer(r[1],size,false);}
+        catch(const std::runtime_error&){return false;}
+        // Only contiguous, fully checked ranges use libc. A rejected range has
+        // changed no bytes: defer to the original routine outside Jit::Run so
+        // split mappings and faults retain their ordinary execution semantics.
+        if(copy)memmove(dst,src,size);else memset(dst,value,size);
+        return true;
+    }
+    void invoke_service(size_t i){
+        auto& r=regs();
+            try{
+                auto& binding=ServiceBindings[i];auto fn=service_functions[i];
+                bool report;{std::lock_guard<std::recursive_mutex> lock(object_mutex);report=verbose_trace||!service_printed[i];service_printed[i]=true;}
+                if(report)log(std::string("ARM32 -> NXNative ")+binding.name);
+                switch(binding.adapter){
+                case ServiceAdapter::MemoryCopy:case ServiceAdapter::MemoryMove:
+                case ServiceAdapter::MemorySet:case ServiceAdapter::AeabiSet:case ServiceAdapter::MemoryClear:{
+                    auto args=r;
+                    if(!memory_service(i))r[0]=guest_call_at(original_export(binding.name),{args[0],args[1],args[2],args[3]});
+                    break;
+                }
+                case ServiceAdapter::SystemDataSize:{
+                    u32 out=r[0];pointer(out,4,true);size_t size=0;
+                    u32 rc=reinterpret_cast<u32(*)(size_t*,u64)>(fn)(&size,u64(r[2])|(u64(r[3])<<32));
+                    if(!rc){if(size>UINT32_MAX)throw std::runtime_error("ARM32 system data cache size exceeds ABI");write<u32>(out,size);}r[0]=rc;break;
+                }
+                case ServiceAdapter::SystemDataMount:{
+                    auto name=string(r[0]);u32 cache=read<u32>(r[13]),size=read<u32>(r[13]+4);
+                    r[0]=reinterpret_cast<u32(*)(const char*,u64,void*,size_t)>(fn)(name.c_str(),u64(r[2])|(u64(r[3])<<32),pointer(cache,size,true),size);break;
+                }
+
+                case ServiceAdapter::Self:
+                    if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],4,false));
+                    else reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],4,false));break;
+                case ServiceAdapter::SelfInt:r[0]=reinterpret_cast<u32(*)(void*,int)>(fn)(pointer(r[0],4,false),r[1]);break;
+                case ServiceAdapter::SelfUid:r[0]=reinterpret_cast<u32(*)(void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],16,false));break;
+                case ServiceAdapter::MiiGet:{
+                    int count=int32_t(r[3]);if(count<0 || count>1024)throw std::runtime_error("invalid ARM32 Mii count");
+                    size_t stride=std::string(binding.name).find("15CharInfoElement")!=std::string::npos?92:88;
+                    r[0]=reinterpret_cast<u32(*)(void*,void*,void*,int,int)>(fn)(pointer(r[0],4,false),pointer(r[1],4,true),pointer(r[2],count*stride,true),count,read<u32>(r[13]));break;
+                }
+                case ServiceAdapter::MiiDefault:r[0]=reinterpret_cast<u32(*)(void*,void*,int)>(fn)(pointer(r[0],4,false),pointer(r[1],88,true),r[2]);break;
+                case ServiceAdapter::MiiRandom:r[0]=reinterpret_cast<u32(*)(void*,void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],88,true),pointer(r[2],12,false));break;
+                case ServiceAdapter::MiiIndex:r[0]=reinterpret_cast<u32(*)(void*,void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],4,true),pointer(r[2],88,false));break;
+
+                case ServiceAdapter::Float2:reinterpret_cast<void(*)(float,float)>(fn)(float_arg(0),float_arg(1));break;
+                case ServiceAdapter::AudioClose:audio_close(r[0],r[1]);break;
+                case ServiceAdapter::AudioExecute:r[0]=audio_execute(r[0]);break;
+                case ServiceAdapter::VibrationBatch:{
+                    int count=int32_t(r[2]);if(count<0)throw std::runtime_error("negative ARM32 vibration batch count");
+                    auto* handles=pointer(r[0],size_t(count)*4,false);auto* values=pointer(r[1],size_t(count)*16,false);
+                    r[0]=reinterpret_cast<u32(*)(const void*,const void*,int)>(fn)(handles,values,count);break;
+                }
+                case ServiceAdapter::AudioDeviceVolume:
+                    reinterpret_cast<void(*)(const char*,float)>(fn)(static_cast<const char*>(pointer(r[0],256,false)),float_arg(0));break;
+                case ServiceAdapter::AudioInit:{
+                    u32 out=r[0];guest_call_at(original_export(binding.name),{out,0,0,0});write<u32>(out+0x2c,1);write<u32>(out+0x30,1);break;
+                }
+                case ServiceAdapter::AudioWorkSize:case ServiceAdapter::AudioOpen:case ServiceAdapter::AudioConfig:{
+                    bool opening=binding.adapter==ServiceAdapter::AudioOpen,config=binding.adapter==ServiceAdapter::AudioConfig;auto args=r;
+                    u32 source=opening?r[2]:config?r[1]:r[0],saved_sp=r[13],temporary=(saved_sp-0x80)&~7u;
+                    auto* input=pointer(source,0x40,false);auto* output=pointer(temporary,0x40,true);memcpy(output,input,0x40);
+                    // The original SDK provides a local CPU/DFC renderer when
+                    // renderingDevice is CPU and executionMode is manual, the
+                    // same local-server mode used by the native audio backend.
+                    // No fictitious Horizon audio service session is created.
+                    write<u32>(temporary+0x2c,1);write<u32>(temporary+0x30,1);r[13]=temporary;
+                    if(opening){u32 size=read<u32>(saved_sp);std::array<u32,1> tail{size};
+                        r[0]=guest_call_at(original_export(binding.name),{args[0],args[1],temporary,args[3]},tail);
+                    }else if(config)r[0]=guest_call_at(original_export(binding.name),{args[0],temporary,args[2],args[3]});
+                    else r[0]=guest_call_at(original_export(binding.name),{temporary,0,0,0});
+                    r[13]=saved_sp;if(opening && !r[0])audio_start(args[0]);break;
+                }
+                case ServiceAdapter::TouchState:
+                    reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],0x38,true));break;
+                case ServiceAdapter::VibrationValue:
+                    reinterpret_cast<void(*)(const void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],16,false));break;
+                case ServiceAdapter::HidHandles:{
+                    int count=int32_t(r[1]);if(count>1024)throw std::runtime_error("invalid ARM32 controller handle count");
+                    r[0]=reinterpret_cast<int(*)(void*,int,const void*,u32)>(fn)(pointer(r[0],count>0?size_t(count)*4:0,true),count,pointer(r[2],4,false),r[3]);break;
+                }
+                case ServiceAdapter::HidStates:case ServiceAdapter::MotionStates:{
+                    int count=int32_t(r[1]);if(count>1024)throw std::runtime_error("invalid ARM32 controller state count");
+                    size_t stride=binding.adapter==ServiceAdapter::HidStates?0x28:0x60;
+                    auto* data=pointer(r[0],count>0?size_t(count)*stride:0,true);auto* id=pointer(r[2],4,false);
+                    r[0]=reinterpret_cast<int(*)(void*,int,const void*)>(fn)(data,count,id);break;
+                }
+                case ServiceAdapter::String1:{
+                    auto text=string(r[0]);if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(const char*)>(fn)(text.c_str());
+                    else reinterpret_cast<void(*)(const char*)>(fn)(text.c_str());break;
+                }
+                case ServiceAdapter::StringUid:{
+                    auto text=string(r[0]);r[0]=reinterpret_cast<u32(*)(const char*,const void*)>(fn)(text.c_str(),pointer(r[1],16,false));break;
+                }
+                case ServiceAdapter::Out32:
+                    r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],4,true));break;
+                case ServiceAdapter::UserOpen:{
+                    u32 out=r[0];pointer(out,4,true);std::array<u64,3> handle{};
+                    u32 rc=reinterpret_cast<u32(*)(void*)>(fn)(handle.data());
+                    if(!rc){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
+                        token=next_object;next_object+=16;user_handles.emplace(token,handle);}write<u32>(out,token);}
+                    r[0]=rc;break;
+                }
+                case ServiceAdapter::UserId:{
+                    auto* out=pointer(r[0],16,true);u32 token=read<u32>(r[1]);std::array<u64,3> handle;
+                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=user_handles.find(token);
+                        if(it==user_handles.end())throw std::runtime_error("invalid ARM32 user handle");handle=it->second;}
+                    r[0]=reinterpret_cast<u32(*)(void*,const void*)>(fn)(out,handle.data());break;
+                }
+                case ServiceAdapter::IdArray:{
+                    auto* data=pointer(r[0],size_t(r[1])*4,false);
+                    reinterpret_cast<void(*)(const void*,u64)>(fn)(data,r[1]);break;
+                }
+                case ServiceAdapter::Ref32:{
+                    auto* data=pointer(r[0],4,false);
+                    if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(const void*)>(fn)(data);
+                    else reinterpret_cast<void(*)(const void*)>(fn)(data);break;
+                }
+                case ServiceAdapter::FileOpen:{
+                    u32 out=r[0];pointer(out,4,true);auto path=string(r[1]);u64 handle=0;
+                    u32 rc=reinterpret_cast<u32(*)(u64*,const char*,int)>(fn)(&handle,path.c_str(),r[2]);
+                    if(!rc){u32 token;{std::lock_guard<std::recursive_mutex> lock(object_mutex);
+                        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
+                        token=next_object;next_object+=16;file_handles.emplace(token,handle);}write<u32>(out,token);}
+                    r[0]=rc;break;
+                }
+                case ServiceAdapter::FileCreate:{
+                    auto path=string(r[0]);int64_t size=u64(r[2])|(u64(r[3])<<32);
+                    r[0]=reinterpret_cast<u32(*)(const char*,int64_t)>(fn)(path.c_str(),size);break;
+                }
+                case ServiceAdapter::FileSize:case ServiceAdapter::FileRead:case ServiceAdapter::FileReadExact:case ServiceAdapter::FileWrite:case ServiceAdapter::FileSetSize:case ServiceAdapter::FileFlush:case ServiceAdapter::FileClose:{
+                    bool exact=binding.adapter==ServiceAdapter::FileReadExact,close=binding.adapter==ServiceAdapter::FileClose;
+                    bool first=exact||close||binding.adapter==ServiceAdapter::FileWrite||binding.adapter==ServiceAdapter::FileSetSize||binding.adapter==ServiceAdapter::FileFlush;
+                    u32 token=r[first?0:1];u64 handle;
+                    {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto it=file_handles.find(token);
+                        if(it==file_handles.end())throw std::runtime_error("invalid ARM32 file handle "+hex(token));handle=it->second;}
+                    if(close){reinterpret_cast<void(*)(u64)>(fn)(handle);std::lock_guard<std::recursive_mutex> lock(object_mutex);file_handles.erase(token);}
+                    else if(binding.adapter==ServiceAdapter::FileFlush)r[0]=reinterpret_cast<u32(*)(u64)>(fn)(handle);
+                    else if(binding.adapter==ServiceAdapter::FileSetSize)r[0]=reinterpret_cast<u32(*)(u64,int64_t)>(fn)(handle,u64(r[2])|(u64(r[3])<<32));
+                    else if(binding.adapter==ServiceAdapter::FileWrite){
+                        int64_t offset=u64(r[2])|(u64(r[3])<<32);u32 buffer=read<u32>(r[13]),size=read<u32>(r[13]+4),option=read<u32>(r[13]+8);
+                        r[0]=reinterpret_cast<u32(*)(u64,int64_t,const void*,size_t,const void*)>(fn)(handle,offset,pointer(buffer,size,false),size,pointer(option,4,false));
+                    }else if(binding.adapter==ServiceAdapter::FileSize){
+                        auto* out=pointer(r[0],8,true);r[0]=reinterpret_cast<u32(*)(void*,u64)>(fn)(out,handle);
+                    }else{
+                        // AAPCS32 aligns the signed 64-bit offset to r2/r3 in both overloads.
+                        int64_t offset=u64(r[2])|(u64(r[3])<<32);u32 buffer=read<u32>(r[13]),size=read<u32>(r[13]+4);
+                        auto* data=pointer(buffer,size,true);
+                        if(exact)r[0]=reinterpret_cast<u32(*)(u64,int64_t,void*,size_t)>(fn)(handle,offset,data,size);
+                        else{u32 out=r[0];pointer(out,4,true);size_t count=0;
+                            u32 rc=reinterpret_cast<u32(*)(size_t*,u64,int64_t,void*,size_t)>(fn)(&count,handle,offset,data,size);
+                            if(!rc){if(count>size)throw std::runtime_error("native file read exceeds guest buffer");write<u32>(out,count);}r[0]=rc;}
+                    }break;
+                }
+                case ServiceAdapter::EntryType:{
+                    auto* out=pointer(r[0],4,true);auto path=string(r[1]);
+                    r[0]=reinterpret_cast<u32(*)(void*,const char*)>(fn)(out,path.c_str());break;
+                }
+                case ServiceAdapter::NoArgs:
+                    if(binding.returns_result)r[0]=reinterpret_cast<u32(*)()>(fn)();
+                    else reinterpret_cast<void(*)()>(fn)();
+                    break;
+                case ServiceAdapter::U64Result0:{u64 value=reinterpret_cast<u64(*)()>(fn)();r[0]=value;r[1]=value>>32;break;}
+                case ServiceAdapter::Struct8Result0:case ServiceAdapter::Struct8Result1:{
+                    // AAPCS32 returns this aggregate through hidden r0, unlike a scalar u64.
+                    u32 out=r[0];pointer(out,8,true);
+                    u64 value=binding.adapter==ServiceAdapter::Struct8Result0?reinterpret_cast<u64(*)()>(fn)():reinterpret_cast<u64(*)(u32)>(fn)(r[1]);
+                    write<u64>(out,value);break;
+                }
+                case ServiceAdapter::Int1:
+                    if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(u32)>(fn)(r[0]);
+                    else reinterpret_cast<void(*)(u32)>(fn)(r[0]);
+                    break;
+                case ServiceAdapter::Int2:
+                    if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(u32,u32)>(fn)(r[0],r[1]);
+                    else reinterpret_cast<void(*)(u32,u32)>(fn)(r[0],r[1]);
+                    break;
+                case ServiceAdapter::NvnBootstrap:{
+                    auto name=string(r[0]);r[0]=nvn_function(name,reinterpret_cast<void*(*)(const char*)>(fn)(name.c_str()));break;
+                }
+                case ServiceAdapter::ViVsync:{
+                    auto* event=pointer(r[0],0x40,true);auto* display=native_object(r[1],"display");
+                    r[0]=reinterpret_cast<u32(*)(void*,void*)>(fn)(event,display);break;
+                }
+                case ServiceAdapter::ViDisplay:{
+                    u32 out=r[0];pointer(out,4,true);void* display=nullptr;
+                    u32 rc=reinterpret_cast<u32(*)(void**)>(fn)(&display);
+                    if(!rc)write<u32>(out,object_token(display,"display"));r[0]=rc;break;
+                }
+                case ServiceAdapter::ViLayer:case ServiceAdapter::ViWindow:{
+                    bool layer=binding.adapter==ServiceAdapter::ViLayer;u32 out=r[0];pointer(out,4,true);
+                    void* object=native_object(r[1],layer?"display":"layer"),*result=nullptr;
+                    u32 rc=reinterpret_cast<u32(*)(void**,void*)>(fn)(&result,object);
+                    if(!rc)write<u32>(out,object_token(result,layer?"layer":"native window"));r[0]=rc;break;
+                }
+                case ServiceAdapter::ViScaling:
+                    r[0]=reinterpret_cast<u32(*)(void*,int)>(fn)(native_object(r[0],"layer"),r[1]);break;
+                case ServiceAdapter::ViReleaseLayer:case ServiceAdapter::ViReleaseDisplay:{
+                    u32 token=r[0];auto* object=native_object(token,binding.adapter==ServiceAdapter::ViReleaseLayer?"layer":"display");
+                    reinterpret_cast<void(*)(void*)>(fn)(object);{std::lock_guard<std::recursive_mutex> lock(object_mutex);native_objects.erase(token);}break;
+                }
+                case ServiceAdapter::BufferSize2:{
+                    auto* memory=pointer(r[0],r[1],true);
+                    reinterpret_cast<void(*)(void*,size_t)>(fn)(memory,r[1]);break;
+                }
+                case ServiceAdapter::OutMemoryInfo:{
+                    auto* memory=pointer(r[0],64,true);
+                    reinterpret_cast<void(*)(void*)>(fn)(memory);break;
+                }
+                case ServiceAdapter::OutSize32:{
+                    u32 out=r[0];pointer(out,4,true);size_t value=0;
+                    u32 rc=reinterpret_cast<u32(*)(size_t*)>(fn)(&value);
+                    if(!rc){if(value>UINT32_MAX)throw std::runtime_error("native service size exceeds ARM32");write<u32>(out,value);}
+                    r[0]=rc;break;
+                }
+                case ServiceAdapter::MountRom:{
+                    auto name=string(r[0]);auto* cache=pointer(r[1],r[2],true);
+                    r[0]=reinterpret_cast<u32(*)(const char*,void*,size_t)>(fn)(name.c_str(),cache,r[2]);break;
+                }
+                }
+            }catch(const std::exception& e){fail(e.what());}
+    }
+    bool kernel_service(u32 svc){
+        switch(svc){
+        case 0x08:case 0x09:case 0x0a:case 0x0b:case 0x0c:case 0x0d:case 0x0e:case 0x0f:case 0x10:
+        case 0x11:case 0x12:case 0x17:case 0x18:case 0x19:case 0x1a:case 0x1b:case 0x1c:case 0x1d:case 0x25:case 0x34:case 0x35:case 0x45:return true;
+        case 0x16:return !transfers.count(regs()[0]);
+        default:return false;
+        }
+    }
+    void invoke_kernel(u32 svc){
+        auto& r=regs();try{
+        if(getenv("DM_ARM32_WAIT_TRACE") && (svc==0x18 || svc==0x1a || svc==0x1c || svc==0x34)){
+            auto key=std::array<u32,3>{svc,r[1],r[14]};
+            if(thread().traced_waits.insert(key).second){
+                log("ARM32 wait context="+std::to_string(thread().serial)+" svc="+hex(svc)+" pc="+hex(r[15])+" lr="+hex(r[14])+" sp="+hex(r[13])+" r0="+hex(r[0])+" r1="+hex(r[1])+" r2="+hex(r[2])+" r3="+hex(r[3]));
+                unsigned n=0;for(u32 off=0;off<1536 && n<18;off+=4){
+                    if(!region(r[13]+off,4))break;u32 v=read<u32>(r[13]+off);
+                    for(auto& m:modules)if(v>=m.base && u64(v)<u64(m.base)+m.text){log("ARM32 wait stack context="+std::to_string(thread().serial)+" +"+hex(off)+": "+m.name+"+"+hex(v-m.base));n++;break;}
+                }
+            }
+        }
+        if(host.thread_svc){
+                u64 native[32]{};for(unsigned i=0;i<13;i++)native[i]=r[i];native[30]=r[14];
+                bool handled=false;
+                switch(svc){
+                case 0x08:
+                    native[4]=r[0];native[5]=r[4];handled=true;break;
+                case 0x09:case 0x0a:case 0x45:case 0x11:case 0x12:case 0x17:case 0x19:
+                case 0x0c:case 0x0d:case 0x10:case 0x25:handled=true;break;
+                case 0x0e:handled=true;break;
+                case 0x0f:native[2]=u64(r[2])|(u64(r[3])<<32);handled=true;break;
+                case 0x18:
+                    if(r[2]>64)throw std::runtime_error("ARM32 wait handle count exceeds kernel limit");
+                    native[1]=reinterpret_cast<uintptr_t>(pointer(r[1],size_t(r[2])*4,false));
+                    native[3]=u64(r[0])|(u64(r[3])<<32);handled=true;break;
+                case 0x1a:native[1]=reinterpret_cast<uintptr_t>(pointer(r[1],4,true));handled=true;break;
+                case 0x1b:case 0x1d:native[0]=reinterpret_cast<uintptr_t>(pointer(r[0]&~3u,4,true));handled=true;break;
+                case 0x1c:
+                    native[0]=reinterpret_cast<uintptr_t>(pointer(r[0],4,true));native[1]=reinterpret_cast<uintptr_t>(pointer(r[1]&~3u,4,true));
+                    native[3]=u64(r[3])|(u64(r[4])<<32);handled=true;break;
+                case 0x34:case 0x35:{
+                    // The ILP32 address-arbiter ABI has a 32-bit comparison
+                    // value; WaitForAddress splits its timeout across r3/r4.
+                    // Run the actual native wait outside the CPU/metadata lock.
+                    if(r[0]&3){r[0]=0xcc01;return;}
+                    if(r[1]>2)throw std::runtime_error("ARM32 address-arbiter type not implemented: "+std::to_string(r[1]));
+                    bool writing=svc==0x34?r[1]==1:r[1]!=0;
+                    try{native[0]=reinterpret_cast<uintptr_t>(pointer(r[0],4,writing));}
+                    catch(const std::runtime_error&){r[0]=0xd401;return;}
+                    if(svc==0x34)native[3]=u64(r[3])|(u64(r[4])<<32);
+                    handled=true;break;
+                }
+                case 0x0b:native[0]=u64(r[0])|(u64(r[1])<<32);handled=true;break;
+                case 0x16:{GuestMemoryRead metadata(memory_mutex);handled=!transfers.count(r[0]);break;}
+                }
+                if(handled){
+                    if(!host.thread_svc(svc,native))throw std::runtime_error("native thread backend rejected ARM32 SVC");
+                    if(svc==0x0b)return;
+                    r[0]=native[0];r[1]=native[1];
+                    if(svc==0x45)r[2]=native[2];
+                    if(svc==0x25){r[1]=native[1];r[2]=native[1]>>32;}
+                    if(svc==0x0e){r[2]=native[2];r[3]=native[2]>>32;}
+                    return;
+                }
+            }
+            throw std::runtime_error("unhandled native ARM32 kernel dispatch");
+        }catch(const std::exception& e){fail(e.what());}
+    }
+    void CallSVC(u32 svc)override{
+        auto& t=thread();auto& event=t.event;auto& pending_service=t.pending_service;auto& pending_nvn=t.pending_nvn;
+        auto& r=regs();u32 pc=r[15] - (this->cpsr()&0x20 ? 2 : 4);
+        if(svc>=0xffff00 && svc<=0xffff03 && pc==ReturnPC+(svc-0xffff00)*16){
+            if(svc==0xffff00){event=Event::Return;halt();}
+            else if(svc==0xffff01){rtld_initialized=true;log("rtld initialization callback");}
+            else if(svc==0xffff02){event=Event::Initializers;halt();}
+            else{event=Event::AudioLoop;halt();}return;
+        }
+        if(cached_cpu_maps && inline_nvn && inline_buffer_map && svc>=0xfe0000 && svc<0xfe2000){
+            for(auto& binding:cpu_map_entries){auto* entry=binding.load(std::memory_order_acquire);
+                if(entry && svc==0xfe0000+entry->index){
+                    if(pc!=NvnCallBase+8*entry->index){fail("invalid ARM32 NVN trampoline");return;}
+                    profile_cpu_map(entry->cpu_map);
+                    try{invoke_cached_cpu_map(*entry);}catch(const std::exception& e){fail(e.what());}
+                    return;
+                }
+            }
+        }
+        size_t nvn_count;{std::lock_guard<std::recursive_mutex> lock(object_mutex);nvn_count=nvn_functions.size();}
+        if(svc>=0xfe0000 && svc<0xfe0000+nvn_count){
+            size_t i=svc-0xfe0000;if(pc!=NvnCallBase+8*i){fail("invalid ARM32 NVN trampoline");return;}
+            bool immediate;unsigned cpu_map;{std::lock_guard<std::recursive_mutex> lock(object_mutex);auto& entry=nvn_functions.at(i);immediate=inline_nvn && entry.inline_state;cpu_map=entry.cpu_map;}
+            if(cpu_map)profile_cpu_map(cpu_map);
+            if(immediate){invoke_nvn(i);return;}
+            pending_service=i;pending_nvn=true;event=Event::HostService;halt();return;
+        }
+        if(svc>=0xff0100 && svc<0xff0100+service_functions.size()) {
+            size_t i=svc-0xff0100;
+            if(pc!=ReturnPC+0x100+8*i || !service_active[i]){fail("invalid ARM32 service trampoline");return;}
+            if(inline_memory && ServiceBindings[i].adapter>=ServiceAdapter::MemoryCopy){
+                try{if(memory_service(i))return;}catch(const std::exception& e){fail(e.what());return;}
+            }
+            pending_service=i;pending_nvn=false;event=Event::HostService;halt();
+            return;
+        }
+        // Reading time has no mapping side effects. Like the counter-register
+        // callback, it can finish in the current core without yielding a turn.
+        if(svc==0x1e && inline_tick){u64 value=GetCNTPCT();auto& r=regs();r[0]=value;r[1]=value>>32;return;}
+        t.pending_kernel=svc;event=Event::Kernel;halt();
+    }
+    void dispatch_svc(u32 svc){
+        auto& t=thread();auto& r=regs();u32 pc=r[15]-(cpsr()&0x20?2:4);
+        if(profile_memory){if(svc==0x06)++t.query_memory_calls;if(svc==0x29)++t.get_info_calls;}
+        try{
+            // The deferred diagnostic path also must not invalidate mappings
+            // or block all readers for a read-only clock query.
+            if(svc==0x1e){u64 value=GetCNTPCT();r[0]=value;r[1]=value>>32;return;}
+            bool native=false;{GuestMemoryRead metadata(memory_mutex);native=host.thread_svc && kernel_service(svc);}
+            if(native){invoke_kernel(svc);return;}
+            if(svc==0x5f){ // Cache maintenance reads mappings; it must not stop all CPUs as a metadata writer.
+                GuestMemoryRead metadata(memory_mutex);
+                // FlushProcessDataCache: ILP32 address r2/r3, size r1/r4.
+                u64 address=u64(r[2])|(u64(r[3])<<32),size=u64(r[1])|(u64(r[4])<<32);
+                if(!size){r[0]=0xca01;return;}
+                if(address>UINT32_MAX || size>UINT32_MAX || address+size>0x100000000ull){r[0]=0xd401;return;}
+                if(r[0]!=0xffff8001u){r[0]=0xe401;return;}
+                void* data=nullptr;try{data=pointer(u32(address),size,false);}catch(const std::runtime_error&){r[0]=0xd401;return;}
+                if(sys_cache_control(kCacheFunctionFlushDcache,data,size))throw std::runtime_error("native ARM32 data cache flush failed");
+                std::atomic_thread_fence(std::memory_order_seq_cst);r[0]=0;return;
+            }
+        }catch(const std::exception& e){fail(e.what());return;}
+        std::lock_guard<GuestMemoryMutex> memory_lock(memory_mutex);
+        try{
+            if(verbose_trace||svc_printed.insert(svc).second)log("ARM32 SVC "+hex(svc)+" pc="+hex(pc)+" r0="+hex(r[0])+" r1="+hex(r[1])+" r2="+hex(r[2])+" r3="+hex(r[3]));
+            switch(svc){
+            case 0x04:{ // MapMemory borrows heap pages as a stack, retaining their physical bytes.
+                u32 destination=r[0],source=r[1],size=r[2];
+                if((destination|source)&4095){r[0]=0xcc01;return;}
+                if(!size || size&4095){r[0]=0xca01;return;}
+                if(destination<StackBase || u64(destination)+size>ReturnPC || source<HeapBase || u64(source)+size>u64(HeapBase)+heap_size){r[0]=0xd401;return;}
+                for(auto& [base,region]:regions)if(u64(destination)<u64(base)+region->size && u64(destination)+size>base){r[0]=0xd401;return;}
+                for(auto& [h,t]:transfers)if(u64(source)<u64(t.base)+t.size && u64(source)+size>t.base){r[0]=0xd401;return;}
+                try{transfer_access(source,size,true);}catch(const std::runtime_error&){r[0]=0xd401;return;}
+                auto* memory=static_cast<uint8_t*>(pointer(source,size,true));
+                map(destination,size,3,"mapped stack",memory);stack_aliases.emplace(destination,StackAlias{source,size});r[0]=0;return;
+            }
+            case 0x05:{
+                auto it=stack_aliases.find(r[0]);
+                if(it==stack_aliases.end() || it->second.source!=r[1] || it->second.size!=r[2]){r[0]=0xd401;return;}
+                regions.erase(r[0]);stack_aliases.erase(it);r[0]=0;return;
+            }
+            case 0x15: { // CreateTransferMemory: keep ownership/protection until the last handle closes.
+                u32 base=r[1],size=r[2],perm=r[3];
+                if(base&4095){r[0]=0xcc01;return;}
+                if(!size || (size&4095)){r[0]=0xca01;return;}
+                if(perm!=0 && perm!=1 && perm!=3){r[0]=0xd801;return;}
+                if(base<HeapBase || u64(base)+size>u64(HeapBase)+heap_size){r[0]=0xd401;return;}
+                for(auto& [h,t]:transfers)if(u64(base)<u64(t.base)+t.size && u64(base)+size>t.base){r[0]=0xd401;return;}
+                u32 handle=0x2001;while(transfers.count(handle))handle++;
+                if(handle>=0x10000){r[0]=0xce01;return;}
+                for(auto& [destination,a]:stack_aliases)if(u64(base)<u64(a.source)+a.size && u64(base)+size>a.source){r[0]=0xd401;return;}
+                transfers.emplace(handle,TransferMemory{base,size,perm});r[0]=0;r[1]=handle;return;
+            }
+            case 0x16: { // Closing the only reference restores the owner's original RW mapping.
+                if(transfers.erase(r[0])){r[0]=0;return;}
+                r[0]=0xe401;return;
+            }
+            case 0x1d: { // SignalProcessWideKey: the kernel clears a key with no remaining waiters.
+                // This bootstrap currently has one thread and rejects guest wait/thread creation.
+                // There can be no waiter to wake until the scheduler bridge is introduced.
+                write<u32>(r[0]&~3u,0);return;
+            }
+            case 0x06: { // QueryMemory keeps 64-bit address/size fields even in the ILP32 ABI.
+                u64 address=r[2],lo=0,hi=0x100000000ull;u32 state=0,permission=0,attribute=0;
+                for(auto& [base,owned]:regions){auto& region=*owned;u64 end=u64(base)+(base==HeapBase?heap_size:region.size);if(end==base)continue;
+                    if(address>=base && address<end){lo=base;hi=end;permission=region.permission;state=base==HeapBase?5:base==ThreadLocalBase?12:(base==StackBase || region.name=="mapped stack")?11:3;
+                        for(auto& m:modules)if(base==m.base){if(address<u64(base)+m.text){hi=u64(base)+m.text;permission=5;}
+                            else if(address<u64(base)+m.data_start){lo=u64(base)+m.text;hi=u64(base)+m.data_start;permission=1;}
+                            else{lo=u64(base)+m.data_start;permission=3;state=4;}break;}
+                        break;
+                    }
+                    if(end<=address)lo=std::max(lo,end);else if(base>address)hi=std::min(hi,u64(base));
+                }
+                for(auto& [h,t]:transfers){u64 end=u64(t.base)+t.size;
+                    if(address>=t.base && address<end){lo=t.base;hi=end;state=5;permission=t.permission;attribute=1;break;}
+                    if(end<=address)lo=std::max(lo,end);else if(t.base>address)hi=std::min(hi,u64(t.base));
+                }
+                for(auto& [destination,a]:stack_aliases){u64 end=u64(a.source)+a.size;
+                    if(address>=a.source && address<end){lo=a.source;hi=end;state=5;permission=0;attribute=1;break;}
+                    if(end<=address)lo=std::max(lo,end);else if(a.source>address)hi=std::min(hi,u64(a.source));
+                }
+                u32 output=r[0];write<u64>(output,lo);write<u64>(output+8,hi-lo);
+                write<u32>(output+16,state);write<u32>(output+20,attribute);write<u32>(output+24,permission);
+                write<u32>(output+28,0);write<u32>(output+32,0);write<u32>(output+36,0);
+                r[0]=0;r[1]=0;return;
+            }
+            case 0x0d: { // SetThreadPriority, reflected by GetThreadPriority.
+                if(r[0]!=0x1001 && r[0]!=0xffff8000){r[0]=0xe401;return;}
+                if(r[1]>63)throw std::runtime_error("invalid ARM32 thread priority");
+                main_priority=r[1];r[0]=0;return;
+            }
+            case 0x0e: { // GetThreadCoreMask: result r0, core r1, 64-bit mask r2/r3.
+                if(r[2]!=0x1001 && r[2]!=0xffff8000){r[0]=0xe401;return;}
+                r[0]=0;r[1]=main_core;r[2]=main_core_mask;r[3]=main_core_mask>>32;return;
+            }
+            case 0x0f: { // The same affinity bookkeeping as the native Mac thread backend.
+                if(r[0]!=0x1001 && r[0]!=0xffff8000){r[0]=0xe401;return;}
+                int core=int32_t(r[1]);u64 mask=u64(r[2])|(u64(r[3])<<32);
+                if(core==-2){core=0;mask=1;}
+                if(core==-3)core=main_core;
+                if((mask&~7ull)||!mask||core < -1||core>2||(core>=0 && !(mask&(1ull<<core))))throw std::runtime_error("invalid ARM32 thread core mask");
+                main_core_mask=mask;if(core>=0)main_core=core;r[0]=0;return;
+            }
+            case 0x10:r[0]=main_core;return;
+            case 0x0c: {
+                if(r[1]!=0x1001 && r[1]!=0xffff8000)throw std::runtime_error("unknown ARM32 thread handle");
+                r[0]=0;r[1]=main_priority;return;
+            }
+            case 0x25: { // GetThreadId: the only live thread until guest-thread creation is implemented.
+                if(r[1]!=0x1001 && r[1]!=0xffff8000)throw std::runtime_error("unknown ARM32 thread handle");
+                r[0]=0;r[1]=0x1001;r[2]=0;return;
+            }
+            case 0x29: { // A32: r1=info type, r2=handle, r0/r3=sub-ID; result r0, value r1/r2.
+                u32 type=r[1];u64 value=0,sub=u64(r[0])|(u64(r[3])<<32);
+                switch(type){
+                case 0:value=7;break;
+                case 2:case 3:value=0;break; // NPDM 32-bit address space without an alias region.
+                case 4:value=HeapBase;break;case 5:value=HeapCapacity;break;
+                case 6:value=0xc0000000;break;
+                case 7:for(auto& m:modules)value+=m.memory->size;value+=heap_size;break;
+                case 8:value=0;break;
+                case 11:if(sub>=entropy.size())throw std::runtime_error("invalid entropy sub-ID");value=entropy[sub];break;
+                case 12:value=0x200000;break;case 13:value=0xffe00000;break;
+                case 14:value=StackBase;break;case 15:value=0x07e00000;break;
+                case 16:value=system_resource;break;case 17:value=0;break;
+                default:throw std::runtime_error("ARM32 GetInfo type not implemented: "+std::to_string(type));
+                }
+                r[0]=0;r[1]=value;r[2]=value>>32;return;
+            }
+            case 0x01: { // SetHeapSize(out*, size): r1=size, result r0 and heap base r1.
+                u32 size=r[1];if(size>HeapCapacity){r[0]=0xd001;return;}if(size&0x1fffff)throw std::runtime_error("invalid ARM32 heap alignment");
+                if(!regions.count(HeapBase))map(HeapBase,HeapCapacity,3,"application heap");
+                for(auto& [h,t]:transfers)if(u64(t.base)+t.size>u64(HeapBase)+size){r[0]=0xd401;return;}
+                for(auto& [destination,a]:stack_aliases)if(u64(a.source)+a.size>u64(HeapBase)+size){r[0]=0xd401;return;}
+                // Decommitting reclaimed pages also guarantees zero-filled regrowth.
+                if(size<heap_size){auto& region=*regions.at(HeapBase);if(mmap(region.data+size,heap_size-size,PROT_READ|PROT_WRITE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==MAP_FAILED)throw std::runtime_error("heap decommit failed");}
+                heap_size=size;r[0]=0;r[1]=HeapBase;return;
+            }
+            case 0x27:{if(r[1]>1<<20)throw std::runtime_error("debug string too long");std::string s;for(u32 i=0;i<r[1];i++)s+=read<char>(r[0]+i);log("[guest] "+s);r[0]=0;return;}
+            case 0x26:{
+                unsigned printed=0;
+                for(u32 off=0;off<4096 && printed<48;off+=4){
+                    if(!region(r[13]+off,4))break;u32 value=read<u32>(r[13]+off);
+                    for(auto& m:modules)if(value>=m.base && u64(value)<u64(m.base)+m.text){
+                        log("ARM32 guest stack +"+hex(off)+": "+m.name+"+"+hex(value-m.base));printed++;break;}
+                }
+                throw std::runtime_error("Guest Break reason="+hex(r[0])+" pc="+hex(pc));
+            }
+            default:throw std::runtime_error("ARM32 Horizon service not implemented: SVC "+hex(svc)+" at "+hex(pc));
+            }
+        }catch(const std::exception& e){fail(e.what());}
+    }
+    void finish(){if(profile_buffer_map)log("ARM32 cached CPU-map summary enabled="+std::to_string(cached_cpu_maps)+" context=0 hits="+std::to_string(main_thread.cpu_map_hits)+" misses="+std::to_string(main_thread.cpu_map_misses));if(direct_memory || profile_memory)log("ARM32 direct-memory summary enabled="+std::to_string(direct_memory)+" table_rebuilds="+std::to_string(direct_rebuilds.load())+" main_callback_reads="+std::to_string(main_thread.callback_reads)+" main_callback_writes="+std::to_string(main_thread.callback_writes));log("ARM32 runtime: "+std::to_string(imported)+" imported blocks; "+std::to_string(code_reads)+" dynamic code reads; module reads="+std::to_string(module_code_reads)+"; ticks="+std::to_string(ticks));}
+};
+thread_local Runtime::ThreadState* Runtime::local_thread=nullptr;
+static std::string directory;static const dm_arm32_host* active_host;static int result;
+// One engine per game process. Native worker threads can outlive the main guest
+// function; the OS reclaims this process-lifetime engine after every thread stops.
+static void run_guest(){try{Runtime& runtime=*new Runtime(directory,*active_host);runtime.prepare();active_host->progress(nullptr,0,0);try{runtime.boot();}catch(...){runtime.finish();runtime.wait_if_paused();throw;}runtime.finish();}
+    catch(const std::exception& e){std::string s="[RED] "+std::string(e.what());active_host->log(s.c_str());active_host->progress(s.c_str(),0,1);result=1;}active_host->finish(result);}
+}
+extern "C" int dm_arm32_run(const char* path,const dm_arm32_host* host,int validate_only){
+    try{if(!path||!host||!host->clock_ns||!host->log||!host->progress||!host->front_run||!host->finish)return 2;
+        if(validate_only){Runtime runtime(path,*host);runtime.prepare();runtime.finish();return 0;}
+        directory=path;active_host=host;result=0;host->front_run(run_guest);return result;
+    }catch(const std::exception& e){host->log(e.what());return 1;}
+}

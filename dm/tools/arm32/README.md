@@ -1,0 +1,87 @@
+# Build an ARM32 Mac app
+
+These steps build New Super Mario Bros. U Deluxe 1.0.2 (title ID `0100EA80032EA000`, base package `v0`, update `v131072`). Run the commands from the repository root.
+
+## Prerequisites
+
+- Apple silicon Mac running macOS 26.6 or later, with full Xcode and the Metal toolchain.
+- Python 3.12 or later with the NXNative build dependencies, .NET 10, CMake, Git, curl, and a few GiB of free space on an APFS volume.
+- The base and update NSPs and the keys from your own console. Use absolute paths outside the source checkout.
+- The bundled shader tools and matching Xcode Metal compiler. Run `python3 dm/gfx/tools/tool_lock.py --check-tools` to check the active toolchain.
+
+## Prepare pinned dependencies
+
+Set the following paths to your local files and build directory:
+
+```sh
+export WORK="/absolute/path/to/arm32-work"
+BASE="/absolute/path/to/base.nsp"
+UPDATE="/absolute/path/to/update.nsp"
+KEYS="/absolute/path/to/prod.keys"
+DEPS="$WORK/deps"
+PIPELINE="$WORK/pipeline"
+mkdir -p "$DEPS" "$WORK/tmp"
+
+git clone https://github.com/lioncash/dynarmic.git "$DEPS/dynarmic"
+git -C "$DEPS/dynarmic" switch --detach a41c380246d3d9f9874f0f792d234dc0cc17c180
+git -C "$DEPS/dynarmic" submodule update --init --recursive
+git clone https://github.com/fmtlib/fmt.git "$DEPS/fmt"
+git -C "$DEPS/fmt" switch --detach 40626af88bd7df9a5fb80be7b25ac85b122d6c21
+curl -fL https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.bz2 \
+  -o "$DEPS/boost_1_84_0.tar.bz2"
+printf '%s  %s\n' cc4b893acf645c9d4b698e9a0f08ca8846aa5d6c68275c14c3e7949c24109454 \
+  "$DEPS/boost_1_84_0.tar.bz2" | shasum -a 256 -c -
+tar -xf "$DEPS/boost_1_84_0.tar.bz2" -C "$DEPS" boost_1_84_0/boost
+```
+
+The ARM32 scripts apply the reviewed Dynarmic changes automatically. The revisions and archive checksum are recorded in [dependencies.json](dependencies.json).
+
+## Extract and translate the game
+
+```sh
+python3 scripts/build_arm32.py --base "$BASE" --update "$UPDATE" --keys "$KEYS" \
+  --work-dir "$PIPELINE" --deps-dir "$DEPS"
+
+extractor="$PIPELINE/nx_extract/nx_extract.dll"
+dotnet "$extractor" "$KEYS" "$BASE" "$UPDATE" "$WORK/image" --romfs-image
+dotnet "$extractor" "$KEYS" "$BASE" "$UPDATE" "$WORK/files"
+```
+
+The compiler validates the module inputs and can reuse matching translated blocks. The extractor checks the merged game data before it writes the files or image.
+
+## Compile shaders and package
+
+```sh
+export DM_GAME=0100EA80032EA000
+export DM_GAMES_DIR="$WORK/profile" DM_GAMES_FIRST=1
+profile="$DM_GAMES_DIR/$DM_GAME"
+image="$WORK/image/RomFS.img"
+
+python3 scripts/pack_arm32_app.py --compile-work "$PIPELINE" --deps-dir "$DEPS" \
+  --work-dir "$WORK" --romfs "$image" --title-id "$DM_GAME" --prepare-profile
+
+python3 dm/gfx/tools/shader_split.py "$WORK/files/RomFS" "$PIPELINE/extract/ExeFS/main" \
+  "$WORK/pkg" "$profile/shader_map.tsv" "$profile/shader_facts.tsv" \
+  "$profile/shader_pairs.tsv" "$profile/pso_pairs.tsv"
+
+chain=$(python3 dm/gfx/tools/dmsh_chain.py)
+WORK="$WORK/tmp" DMSH_TARGETS=mac python3 dm/gfx/tools/own_compilers.py "$WORK/pkg" "$WORK/msl"
+
+python3 scripts/pack_arm32_app.py --compile-work "$PIPELINE" --deps-dir "$DEPS" \
+  --work-dir "$WORK" --romfs "$image" --msl "$WORK/msl/b-$chain.img" \
+  --title-id "$DM_GAME" --direct-memory --core-handoff semaphore \
+  --core-executor --cached-cpu-maps --out "$WORK/NewSuperMarioBrosUDeluxe-1.0.2.app"
+```
+
+Open the resulting app on your Mac. The app includes the NXNative settings launcher. Saves and logs remain keyed by the title ID. After an upstream merge, regenerate the shader libraries for the new chain and repeat the app validation.
+
+## Runtime tests
+
+Use matching `nx_arm32_compile` and `nx_arm32_cli` binaries in `NX_ARM32_COMPILER` and `NX_ARM32_RUNTIME`. For the host-callback tests, build [the fixture host](../tests/fixtures/Arm32HostCallbacks.cpp) with C++20 against the ARM32 runtime, Dynarmic, mcl, and fmt, and set `NX_ARM32_CALLBACK_HOST` to that executable.
+
+```sh
+python3 -m unittest discover -s dm/tools/tests -p 'test_arm32*.py' -v
+python3 -m unittest discover -s dm/tools/tests -p 'test_nsp_mac_app.py' -v
+```
+
+Some tests are skipped when external fixture binaries are unavailable. Use an isolated save when comparing a new app with an earlier build.
