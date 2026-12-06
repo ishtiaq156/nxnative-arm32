@@ -12,7 +12,9 @@ New titles need validation of their CPU code, SDK calls, graphics, audio, input,
 
 ## How to play
 
-The [ARM32 build guide](dm/tools/arm32/README.md) covers prerequisites, game extraction, CPU translation, shader compilation, and Mac app packaging. You will need your own dump and keys. Keep game data, translated CPU blocks, shaders, keys, saves, and app bundles outside this repository.
+The [ARM32 build guide](dm/tools/arm32/README.md) covers prerequisites, game extraction, CPU translation, shader compilation, and Mac app packaging. You will need your own dump and keys, and [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027.2) 27.2 with the Metal toolchain. Keep game data, translated CPU blocks, shaders, keys, saves, and app bundles outside this repository.
+
+If you have multiple Xcode installations, select Xcode 27.2 for the build.
 
 Open the resulting Mac app and select Play in the settings launcher.
 

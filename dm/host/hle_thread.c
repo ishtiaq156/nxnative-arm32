@@ -1573,17 +1573,20 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
     if (wh) return;
     if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
-    uint32_t (*getw)(const void *) = NULL;
+    uint32_t (*getw)(const void *);
     uint32_t r;
     if (foreign_event_create) {
+        getw = foreign_event_write_handle;
+        if (!getw) die("ARM32 SystemEvent backend has no writable-handle callback");
         r = foreign_event_create(ev, autoclear, 1);
     } else {
         uint32_t (*create)(void *, int, int) = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
         getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+        if (!create || !getw) die("nn::os SystemEvent symbols missing");
         r = create(ev, autoclear, 1);
     }
     if (r) die("CreateSystemEvent failed %#x", r);
-    wh = foreign_event_write_handle ? foreign_event_write_handle(ev) : getw(ev);
+    wh = getw(ev);
     pthread_mutex_lock(&g_se_lock);
     if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;

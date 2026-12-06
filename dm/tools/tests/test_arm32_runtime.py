@@ -7,9 +7,9 @@ import subprocess
 import tempfile
 import unittest
 
-COMPILER = os.environ.get('NX_ARM32_COMPILER')
-RUNTIME = os.environ.get('NX_ARM32_RUNTIME')
-CALLBACK_HOST = os.environ.get('NX_ARM32_CALLBACK_HOST')
+COMPILER = os.environ.get('NX_ARM32_COMPILER', '')
+RUNTIME = os.environ.get('NX_ARM32_RUNTIME', '')
+CALLBACK_HOST = os.environ.get('NX_ARM32_CALLBACK_HOST', '')
 
 
 @unittest.skipUnless(COMPILER and RUNTIME, 'external ARM32 compiler and runtime required')

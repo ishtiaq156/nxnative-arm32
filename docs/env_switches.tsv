@@ -10,6 +10,12 @@ DM_AOC_OVERLAY_<n>	path	`=<dir>[:<dir>…]`: mod folders for add-on content inde
 DM_AOC_OWNED	switch	`0` reports no add-on content even when `DM_AOC_DIR` has some, for runs without the DLC
 DM_APP_DM	path	Set by the iOS app of a game of several programs: the running program's `dm/p<N>` folder, where the settings screen finds its `launcher.json`
 DM_APP_VERSION	switch	Overrides the IPA's version in `build_ipa.sh`; by default it is the packed game's display version from its control data (the update's when one is packed)
+DM_ARM32	switch	Select the ARM32 execution bridge in an ARM32-enabled Mac host.
+DM_ARM32_CACHED_CPU_MAPS	diagnostic	Cache validated ARM32 CPU buffer mappings.
+DM_ARM32_CORE_EXECUTOR	diagnostic	Use the cooperative ARM32 software core executor.
+DM_ARM32_CORE_SEMAPHORE	diagnostic	Use the semaphore-based ARM32 virtual core handoff.
+DM_ARM32_TARGETED_SCHEDULER	diagnostic	Wake the selected ARM32 virtual core waiter on handoff.
+DM_ARM32_VALIDATE_ONLY	test	Validate and relocate ARM32 offline blocks before exiting without running the guest.
 DM_AUDIO	switch	`1` plays audio through Core Audio, `0` uses the silent sink; real output is the default on iOS, the silent sink on the Mac (the Mac launcher sets `1`)
 DM_AUDIO_CAPTURE	test	`=<file>`: `tests/t_audio_live.c` records the output device's input (a loopback device such as BlackHole) there as 32-bit float samples, for `dm/tools/audio_channel_check.py`
 DM_AUDIO_CAPTURE_CH	test	`=<n>`: the channels `tests/t_audio_live.c` records with `DM_AUDIO_CAPTURE` (6 by default)

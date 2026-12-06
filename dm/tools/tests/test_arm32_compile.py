@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools/arm32'))
 from prepare import cache_key, validate_object
 
-COMPILER = os.environ.get('NX_ARM32_COMPILER')
+COMPILER = os.environ.get('NX_ARM32_COMPILER', '')
 
 
 @unittest.skipUnless(COMPILER and shutil.which('clang'), 'external ARM32 compiler and clang required')

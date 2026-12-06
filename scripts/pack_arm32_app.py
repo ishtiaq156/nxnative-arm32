@@ -161,8 +161,8 @@ build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, id
     if a.msl:
         sys.path.insert(0, str(REPO/'dm/gfx/tools'))
         import dmsh_chain
-        chain = re.search(r'#define DMSH_CHAIN "([0-9a-f]+)"', (REPO/'dm/gfx/nvn/dmsh_chain.h').read_text()).group(1)
-        if shader_lib.name_of(shader_dir) != 'b-'+chain or not shader_lib.has_app_library(shader_dir):
+        chain = re.search(r'#define DMSH_CHAIN "([0-9a-f]+)"', (REPO/'dm/gfx/nvn/dmsh_chain.h').read_text())
+        if chain is None or shader_lib.name_of(shader_dir) != 'b-'+chain.group(1) or not shader_lib.has_app_library(shader_dir):
             raise ValueError('cached shaders are missing or use a different translation chain')
         stamp = shader_lib.read_stamp(shader_dir)
         if stamp.get('game') != a.title_id.upper() or stamp.get('inputs') != dmsh_chain.inputs(g):
