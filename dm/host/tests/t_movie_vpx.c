@@ -143,6 +143,33 @@ static void aac_output_capacity(void) {
     assert(!h_movie_OutSize(self, &size, &mode) && size == 8192 && mode == MD_MODE_CPU);
 }
 
+static void aac_config(void) {
+    const uint8_t lc[] = {0x13, 0x10}; // 24 kHz LC must not be doubled
+    const uint8_t he[] = {0x13, 0x10, 0x56, 0xe5, 0x98};
+    const uint8_t explicit_he[] = {0x2b, 0x11, 0x88, 0x00};
+    assert(aac_sbr_rate(lc, sizeof lc) == 0);
+    assert(aac_sbr_rate(he, sizeof he) == 48000);
+    assert(aac_sbr_rate(explicit_he, sizeof explicit_he) == 48000);
+    assert(aac_sbr_rate(he, sizeof he - 1) == 0);
+    uint8_t esds[64], *p = esds;
+    p = esds_descr(p, 3, 3 + 5 + 13 + 5 + sizeof he);
+    memset(p, 0, 3); p += 3;
+    p = esds_descr(p, 4, 13 + 5 + sizeof he);
+    *p++ = 0x40; memset(p, 0, 12); p += 12;
+    p = esds_descr(p, 5, sizeof he); memcpy(p, he, sizeof he); p += sizeof he;
+    size_t n = 0;
+    const uint8_t *asc = aac_esds_asc(esds, p - esds, &n);
+    assert(asc && n == sizeof he && !memcmp(asc, he, n));
+    assert(!aac_esds_asc(esds, p - esds - 1, &n));
+    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .ch = 2, .rate = 24000};
+    void *self[2] = {NULL, &d}; int size, mode;
+    d.vhdr[0] = (uint8_t *)he; d.vhdr_n[0] = sizeof he;
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 8192);
+    assert(md_aac_open(&d) && d.rate == 48000);
+    AudioConverterDispose(d.aac);
+    puts("AAC LC and HE-AAC configuration: OK");
+}
+
 static void aac_flush(unsigned ch) {
     aac_input *input = calloc(1, sizeof *input); assert(input); input->ch = ch;
     for (unsigned i = 0; i < 48000 * ch; i++) input->samples[i] = (int16_t)((i * 37u % 24000) - 12000);
@@ -252,6 +279,7 @@ int main(void) {
     playing();
     vorbis_flush();
     aac_output_capacity();
+    aac_config();
     aac_flush(2); aac_flush(6);
     vorbis_window_change();
     vorbis_split();

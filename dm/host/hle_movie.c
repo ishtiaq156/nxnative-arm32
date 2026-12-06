@@ -516,6 +516,62 @@ static int md_vorbis(mdec_t *d, const uint8_t *p, int n, int slot) {
 // The demuxer hands over raw AAC frames (1024 samples each) and the AudioSpecificConfig in csd-0. AudioToolbox takes the configuration as an MPEG-4 ES descriptor (the magic cookie built
 // here as FFmpeg's AudioToolbox decoder builds it); without csd-0 an AAC-LC configuration is made from the sample rate and channel count
 static uint8_t *esds_descr(uint8_t *p, int tag, unsigned n) { *p++ = (uint8_t)tag; for (int i = 3; i > 0; i--) *p++ = (uint8_t)(n >> (7 * i) | 0x80); *p++ = (uint8_t)(n & 0x7f); return p; }
+// MPEG-4 descriptors: the older demuxer may pass an ESDS rather than csd-0.
+static const uint8_t *aac_esds_asc(const uint8_t *p, size_t n, size_t *an) {
+    if (n >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0) { p += 4; n -= 4; }
+    for (int depth = 0; depth < 3; depth++) {
+        if (n < 2) return NULL;
+        int tag = *p++; n--;
+        size_t len = 0; unsigned k, done = 0;
+        for (k = 0; k < 4 && n; k++) {
+            unsigned b = *p++; n--; len = (len << 7) | (b & 127);
+            if (!(b & 128)) { done = 1; break; }
+        }
+        if (!done || len > n || !len) return NULL;
+        n = len;
+        if (tag == 5) { if (n < 2 || n > 64) return NULL; *an = n; return p; }
+        size_t skip;
+        if (tag == 3) {
+            if (n < 3) return NULL;
+            unsigned flags = p[2]; skip = 3 + ((flags & 128) ? 2 : 0);
+            if (flags & 64) { if (skip >= n) return NULL; skip += 1 + p[skip]; }
+            if (flags & 32) skip += 2;
+        } else if (tag == 4) { if (n < 13 || p[0] != 0x40) return NULL; skip = 13; }
+        else return NULL;
+        if (skip >= n) return NULL;
+        p += skip; n -= skip;
+    }
+    return NULL;
+}
+static const int aac_rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+static int aac_bits(const uint8_t *p, int n, int *off, int count) {
+    if (*off < 0 || count < 0 || count > 24 || *off > n * 8 - count) return -1;
+    int v = 0; while (count--) { v = (v << 1) | ((p[*off / 8] >> (7 - *off % 8)) & 1); ++*off; }
+    return v;
+}
+static int aac_freq(const uint8_t *p, int n, int *off) {
+    int i = aac_bits(p, n, off, 4);
+    return i == 15 ? aac_bits(p, n, off, 24) : i >= 0 && i < 13 ? aac_rates[i] : -1;
+}
+// AAC-LC GA-specific config followed by the backwards-compatible SBR sync
+// extension, or explicitly signalled HE-AAC. Return the actual PCM rate.
+static int aac_sbr_rate(const uint8_t *p, int n) {
+    if (!p || n < 2 || n > 64) return 0;
+    int off = 0, aot = aac_bits(p, n, &off, 5);
+    int core = aac_freq(p, n, &off), ch = aac_bits(p, n, &off, 4);
+    if (core <= 0 || ch <= 0) return 0;
+    if (aot == 5 || aot == 29) {
+        int rate = aac_freq(p, n, &off); return rate > 0 ? rate : 0;
+    }
+    if (aot != 2) return 0;
+    if (aac_bits(p, n, &off, 1) < 0) return 0;
+    int depends = aac_bits(p, n, &off, 1);
+    if (depends < 0 || (depends && aac_bits(p, n, &off, 14) < 0)) return 0;
+    int ext = aac_bits(p, n, &off, 1);
+    if (ext < 0 || (ext && aac_bits(p, n, &off, 1) < 0)) return 0;
+    if (aac_bits(p, n, &off, 11) != 0x2b7 || aac_bits(p, n, &off, 5) != 5 || aac_bits(p, n, &off, 1) != 1) return 0;
+    int rate = aac_freq(p, n, &off); return rate > 0 ? rate : 0;
+}
 static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, AudioStreamPacketDescription **pd, void *ud) {
     (void)c; mdec_t *d = ud;
     if (!d->aac_pkt) { *np = 0; return 1; }   // this packet is used up: a non-zero status ends the fill with what was decoded
@@ -524,16 +580,16 @@ static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, A
     *np = 1; d->aac_pkt = NULL; return 0;
 }
 static int md_aac_open(mdec_t *d) {
-    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
     uint8_t asc[64]; int an = d->vhdr_n[0] > 0 && d->vhdr_n[0] <= (int)sizeof asc ? d->vhdr_n[0] : 0;
     if (an) memcpy(asc, d->vhdr[0], (size_t)an);
     if (an >= 2) {   // sampling frequency index and channel configuration from the configuration itself
         int fi = (asc[0] & 7) << 1 | asc[1] >> 7, cc = asc[1] >> 3 & 15;
-        if (fi < 13 && d->rate <= 0) d->rate = rates[fi]; if (cc && cc < 8 && d->ch <= 0) d->ch = cc == 7 ? 8 : cc;
+        if (fi < 13 && d->rate <= 0) d->rate = aac_rates[fi]; if (cc && cc < 8 && d->ch <= 0) d->ch = cc == 7 ? 8 : cc;
     }
     if (d->rate <= 0) d->rate = 48000; if (d->ch <= 0) d->ch = 2;
-    if (!an) { int fi = 3; for (int i = 0; i < 13; i++) if (rates[i] == d->rate) fi = i; asc[0] = (uint8_t)(2 << 3 | fi >> 1); asc[1] = (uint8_t)((fi & 1) << 7 | (d->ch & 15) << 3); an = 2; }
-    AudioStreamBasicDescription in = {.mSampleRate = d->rate, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = (UInt32)d->ch};
+    if (!an) { int fi = 3; for (int i = 0; i < 13; i++) if (aac_rates[i] == d->rate) fi = i; asc[0] = (uint8_t)(2 << 3 | fi >> 1); asc[1] = (uint8_t)((fi & 1) << 7 | (d->ch & 15) << 3); an = 2; }
+    int sbr = aac_sbr_rate(asc, an); if (sbr) d->rate = sbr;
+    AudioStreamBasicDescription in = {.mSampleRate = d->rate, .mFormatID = sbr ? kAudioFormatMPEG4AAC_HE : kAudioFormatMPEG4AAC, .mFramesPerPacket = sbr ? 2048 : 1024, .mChannelsPerFrame = (UInt32)d->ch};
     AudioStreamBasicDescription out = {.mSampleRate = d->rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
                                        .mBytesPerPacket = 2u * d->ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2u * d->ch, .mChannelsPerFrame = (UInt32)d->ch, .mBitsPerChannel = 16};
     OSStatus st = AudioConverterNew(&in, &out, &d->aac);
@@ -794,7 +850,18 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
             if (G.find_buf(md, key, &b) && b && G.data(b) && G.size(b)) { size_t n = G.size(b); free(d->vhdr[k]); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], G.data(b), n); d->vhdr_n[k] = (int)n; } }
         int ch = 0, rate = 0; if (md) { G.find_i32(md, "channel-count", &ch); G.find_i32(md, "sample-rate", &rate); }
         if (ch > 0) d->ch = ch; if (rate > 0) d->rate = rate;
-        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1]);
+        if (d->type == MD_TYPE_AAC) {
+            if (!d->vhdr_n[0] && md) {
+                void *b = NULL;
+                if (G.find_buf(md, "esds", &b) && b && G.data(b)) {
+                    size_t n = 0; const uint8_t *asc = aac_esds_asc(G.data(b), G.size(b), &n);
+                    if (asc) { d->vhdr[0] = malloc(n); if (d->vhdr[0]) { memcpy(d->vhdr[0], asc, n); d->vhdr_n[0] = (int)n; } }
+                }
+            }
+            int sbr = aac_sbr_rate(d->vhdr[0], d->vhdr_n[0]);
+            if (sbr) d->rate = sbr;
+        }
+        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", d->ch, d->rate, d->vhdr_n[0], d->vhdr_n[1]);
         return 0;
     }
     if (d->type == MD_TYPE_AVC && md) {   // SPS / PPS: csd-0 / csd-1 (Annex B, as Android's MediaCodec takes them) or, from this SDK's MP4 demuxer (Super Mario Odyssey), "avcc" = the avcC box
@@ -1019,7 +1086,7 @@ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output
     // of a Vorbis bound every 4 KB AAC frame was played as 0.68 s, the clock crawled, the player stopped taking audio and the opening movie froze on its first second.
     // Vorbis packets vary in length (a long block gives far more than a short one), so its outputs stay at the bound
     if (MD_AUDIO(d)) {
-        int sbr = d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29);
+        int sbr = aac_sbr_rate(d->vhdr[0], d->vhdr_n[0]) || (d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29));
         // The SDK's PCM16 capacity is 4096 bytes per channel (DecoderImpl::GetOutputBufferSize).
         // Halley's movie player allocates half that capacity for one LC frame. Keep the
         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
