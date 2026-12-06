@@ -1287,6 +1287,53 @@ format_name: .asciz "nvnVertexAttribStateGetStreamIndex"
                 self.assertIn('returned r0=0x2d', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_inline_nvn_buffer_address_preserves_wide_result(self):
+        for inline in ('0', '1'):
+            with self.subTest(inline=inline):
+                r = self.callback_fixture('nvnBootstrapLoader', """push {r4-r7,lr}
+sub sp, sp, #20
+movw r4, #0x1020
+movt r4, #0x800
+ldr r4, [r4]
+adr r0, init_name
+blx r4
+mov r5, r0
+adr r0, address_name
+blx r4
+mov r6, r0
+mov r0, sp
+mov r1, #0
+blx r5
+cmp r0, #1
+bne bad
+mov r7, #3
+loop:
+cmp r7, #3
+mov r0, sp
+blx r6
+movw r2, #0xdef0
+movt r2, #0x9abc
+cmp r0, r2
+bne bad
+movw r2, #0x5678
+movt r2, #0x1234
+cmp r1, r2
+bne bad
+subs r7, r7, #1
+bne loop
+mov r0, #42
+b done
+bad: mov r0, #0
+done:
+add sp, sp, #20
+pop {r4-r7,pc}
+init_name: .asciz "nvnBufferInitialize"
+address_name: .asciz "nvnBufferGetAddress"
+.align 2""", env=dict(os.environ, DM_ARM32_INLINE_NVN=inline, DM_ARM32_DIRECT_MEMORY='1'), extended=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_null_texture_query_fails_before_native_host(self):
         r = self.callback_fixture('nvnBootstrapLoader', '''push {r4, lr}
 adr r0, function_name

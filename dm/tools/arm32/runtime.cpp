@@ -310,7 +310,9 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     std::array<void*,std::size(ServiceBindings)> service_functions{};
     std::array<bool,std::size(ServiceBindings)> service_active{};
     struct NvnFunction{std::string name;void* pointer;bool printed=false;u64 tag=0;bool inline_state=false;unsigned cpu_map=0;u32 index=0;};std::deque<NvnFunction> nvn_functions;
-    std::array<std::atomic<NvnFunction*>,2> cpu_map_entries{};
+    // Trampolines are immutable after publication; a stable deque address
+    // avoids taking the shared object lock merely to dispatch a known call.
+    std::array<std::atomic<NvnFunction*>,8192> nvn_entries{};
     const bool semaphore_handoff=getenv("DM_ARM32_CORE_SEMAPHORE") && strcmp(getenv("DM_ARM32_CORE_SEMAPHORE"),"0");
     const bool executor_scheduler=getenv("DM_ARM32_CORE_EXECUTOR") && strcmp(getenv("DM_ARM32_CORE_EXECUTOR"),"0");
     const bool targeted_scheduler=getenv("DM_ARM32_TARGETED_SCHEDULER") && strcmp(getenv("DM_ARM32_TARGETED_SCHEDULER"),"0");
@@ -592,6 +594,13 @@ public:
     void* pointer(u32 address,size_t length,bool writable){
         std::optional<GuestMemoryRead> lock;if(!thread().executing)lock.emplace(memory_mutex);
         if(!address && !length)return nullptr;
+        // During Run the direct-page epoch is protected by the mapping read
+        // lock. Only full, permission-checked pages are admitted; all other
+        // ranges (including cross-page writes) retain the original checks.
+        if(direct_memory && thread().executing && length && length<=4096-(address&4095u)){
+            auto* data=(*(writable?direct_writes:direct_reads))[address>>12];
+            if(data)return data+(address&4095u);
+        }
         transfer_access(address,length,writable);
         auto* r=region(address,length);
         if(!r || (writable && !(r->permission&2)))throw std::runtime_error("invalid ARM32 host-adapter buffer at "+hex(address));
@@ -831,6 +840,13 @@ public:
         // Command-buffer operations retain deferred dispatch: recording can call
         // the game's memory callback and must be allowed to reenter the CPU.
         for(auto prefix:{"nvnVertexAttribState","nvnVertexStreamState","nvnBlendState","nvnColorState","nvnChannelMaskState","nvnPolygonState","nvnDepthStencilState","nvnMultisampleState","nvnTextureView"})if(name.starts_with(prefix))return true;
+        // Pure handle and memory-usage queries do not record commands.
+        // BufferGetAddress may mark a virtual pool's address as taken, but
+        // neither remaps guest CPU memory nor invokes a guest callback.
+        for(auto query:{"nvnBufferGetAddress","nvnDeviceGetTextureHandle","nvnDeviceGetImageHandle","nvnDeviceGetTexelFetchHandle",
+            "nvnCommandBufferGetCommandMemorySize","nvnCommandBufferGetCommandMemoryUsed","nvnCommandBufferGetCommandMemoryFree",
+            "nvnCommandBufferGetControlMemorySize","nvnCommandBufferGetControlMemoryUsed","nvnCommandBufferGetControlMemoryFree"})
+            if(name==query)return true;
         return false;
     }
     u32 nvn_function(const std::string& name,void* function){
@@ -848,7 +864,7 @@ public:
         // Entries never move or disappear; publish only after the trampoline and
         // immutable binding are complete. The map fast path need not inspect a
         // concurrently growing deque or acquire its lookup lock on every SVC.
-        if(cpu_map)cpu_map_entries[cpu_map-1].store(&nvn_functions.back(),std::memory_order_release);
+        nvn_entries[index].store(&nvn_functions.back(),std::memory_order_release);
         return NvnCallBase+8*index;
     }
     void* nvn_object(u32 guest,const std::string& kind,size_t size,bool create=false){
@@ -887,13 +903,18 @@ public:
         if(profile_buffer_map && ++t.cpu_map_calls[kind-1]%65536==0)
             log(std::string("ARM32 CPU map profile function=")+(kind==1?"nvnMemoryPoolMap":"nvnBufferMap")+" context="+std::to_string(t.serial)+" calls="+std::to_string(t.cpu_map_calls[kind-1])+" time_ns="+std::to_string(host.clock_ns())+" lr="+hex(regs()[14]));
     }
+    void report_nvn(NvnFunction& entry){
+        std::atomic_ref<bool> printed(entry.printed);
+        if(verbose_trace || (!printed.load(std::memory_order_relaxed) && !printed.exchange(true,std::memory_order_relaxed)))
+            log("ARM32 NVN -> Metal "+entry.name);
+    }
     void invoke_cached_cpu_map(NvnFunction& entry){
         auto& t=thread();auto& r=regs();auto& cache=t.cpu_maps.at(entry.cpu_map-1);
         // This entry is only used inside Run, with its metadata read lock held.
         // Keep the registry guard through the native query and reverse lookup:
         // a Finalize/reinitialize cannot retire cached object storage in use.
         std::lock_guard<std::recursive_mutex> objects(object_mutex);
-        if(verbose_trace || !entry.printed){entry.printed=true;log("ARM32 NVN -> Metal "+entry.name);}
+        report_nvn(entry);
         u64 mappings=memory_mutex.generation();
         if(cache.mappings!=mappings || cache.objects!=nvn_object_generation || cache.guest!=r[0]){
             const char* kind=entry.cpu_map==1?"memory pool":"buffer";
@@ -920,12 +941,10 @@ public:
         throw std::runtime_error("NVN returned an unregistered native object");
     }
     void invoke_nvn(size_t index){
-        auto& r=regs();const NvnFunction* entry;bool report;
-        {std::lock_guard<std::recursive_mutex> lock(object_mutex);auto& stored=nvn_functions.at(index);entry=&stored;report=verbose_trace||!stored.printed;stored.printed=true;}
-        // deque append preserves references; names and targets are immutable.
-        // Avoid copying/allocating the function name on every graphics call.
+        auto& r=regs();auto* entry=nvn_entries.at(index).load(std::memory_order_acquire);
+        if(!entry){fail("unpublished ARM32 NVN trampoline");return;}
         auto fn=entry->pointer;auto& name=entry->name;u64 tag=entry->tag;
-        if(report)log("ARM32 NVN -> Metal "+name);
+        report_nvn(*entry);
         try{
             if(name=="nvnDeviceGetProcAddress"){
                 auto text=string(r[1]);auto* device=nvn_object(r[0],"device",0x3000);
@@ -1348,23 +1367,20 @@ public:
             else if(svc==0xffff03){event=Event::AudioLoop;halt();}
             else{event=Event::MovieLoop;halt();}return;
         }
-        if(cached_cpu_maps && inline_nvn && inline_buffer_map && svc>=0xfe0000 && svc<0xfe2000){
-            for(auto& binding:cpu_map_entries){auto* entry=binding.load(std::memory_order_acquire);
-                if(entry && svc==0xfe0000+entry->index){
-                    if(pc!=NvnCallBase+8*entry->index){fail("invalid ARM32 NVN trampoline");return;}
+        if(svc>=0xfe0000 && svc<0xfe2000){
+            size_t i=svc-0xfe0000;auto* entry=nvn_entries[i].load(std::memory_order_acquire);
+            if(entry){
+                if(pc!=NvnCallBase+8*i){fail("invalid ARM32 NVN trampoline");return;}
+                if(entry->cpu_map){
                     profile_cpu_map(entry->cpu_map);
-                    try{invoke_cached_cpu_map(*entry);}catch(const std::exception& e){fail(e.what());}
-                    return;
+                    if(cached_cpu_maps && inline_nvn && inline_buffer_map){
+                        try{invoke_cached_cpu_map(*entry);}catch(const std::exception& e){fail(e.what());}
+                        return;
+                    }
                 }
+                if(inline_nvn && entry->inline_state){invoke_nvn(i);return;}
+                pending_service=i;pending_nvn=true;event=Event::HostService;halt();return;
             }
-        }
-        size_t nvn_count;{std::lock_guard<std::recursive_mutex> lock(object_mutex);nvn_count=nvn_functions.size();}
-        if(svc>=0xfe0000 && svc<0xfe0000+nvn_count){
-            size_t i=svc-0xfe0000;if(pc!=NvnCallBase+8*i){fail("invalid ARM32 NVN trampoline");return;}
-            bool immediate;unsigned cpu_map;{std::lock_guard<std::recursive_mutex> lock(object_mutex);auto& entry=nvn_functions.at(i);immediate=inline_nvn && entry.inline_state;cpu_map=entry.cpu_map;}
-            if(cpu_map)profile_cpu_map(cpu_map);
-            if(immediate){invoke_nvn(i);return;}
-            pending_service=i;pending_nvn=true;event=Event::HostService;halt();return;
         }
         if(svc>=0xff0100 && svc<0xff0100+service_functions.size()) {
             size_t i=svc-0xff0100;

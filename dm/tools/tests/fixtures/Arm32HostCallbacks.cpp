@@ -217,6 +217,10 @@ static void copy_t2b(void* cb,const void* tex,const uint32_t* view,const int* re
         throw std::runtime_error("ARM32 texture readback ABI mismatch");
     fprintf(stderr,"authored texture readback invoked\n");
 }
+static uint64_t buffer_address(const void* buffer){
+    if(!buffer || *static_cast<const uint64_t*>(buffer)!=0x425546)throw std::runtime_error("authored buffer address ABI mismatch");
+    return 0x123456789abcdef0ull;
+}
 static void* nvn_bootstrap(const char* name){
     if(!strcmp(name,"nvnCommandBufferInitialize"))return reinterpret_cast<void*>(shader_program_init);
     if(!strcmp(name,"nvnCommandBufferCopyBufferToTexture"))return reinterpret_cast<void*>(copy_b2t);
@@ -235,6 +239,7 @@ static void* nvn_bootstrap(const char* name){
     if(!strcmp(name,"nvnVertexAttribStateGetStreamIndex"))return reinterpret_cast<void*>(vertex_format);
     if(!strcmp(name,"nvnDeviceGetInteger"))return reinterpret_cast<void*>(map_device_integer);
     if(!strcmp(name,"nvnBufferInitialize"))return reinterpret_cast<void*>(map_buffer_initialize);
+    if(!strcmp(name,"nvnBufferGetAddress"))return reinterpret_cast<void*>(buffer_address);
     if(!strcmp(name,"nvnBufferMap"))return reinterpret_cast<void*>(map_buffer);
     if(!strcmp(name,"nvnBufferFinalize"))return reinterpret_cast<void*>(map_buffer_finalize);
     if(!strcmp(name,"nvnMemoryPoolInitialize"))return reinterpret_cast<void*>(map_buffer_initialize);
