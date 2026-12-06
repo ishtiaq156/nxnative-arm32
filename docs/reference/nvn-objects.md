@@ -518,6 +518,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_capture check_t_capture_live`: `t_capture` checks sparse `CAP_REGN` + `CAP_RSPA` round-tripping; `t_capture_live` registers a `BIG_MIN` (256 MiB) chunked pool in `g_big` with two aliased textures at one untouched offset (64×64 then 1024×1024), a packaged texture at another untouched offset, and buffer copies before and between submits, verifying sparse capture size (`< 16 MiB` raw) and bit-for-bit replay across `--repeat 2` and `--warm 2`. Live Ocarina of Time frame-600 footprint measurement with the sparse path remains **open**.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([PR #1574](https://github.com/seedds/nxnative/pull/1574)).
 
+### Dynamic sparse physical backing span table
+
+- **Symptom:** games with more than 256 active sparse virtual-pool mappings cause `nvn_sparse_read_alias` to report every address as sparse-aliased, defeating CPU-clean fast paths (`draw_copy_defer`, `ub_snap`, `sub_copy_defer_ub`, `geo_index_wait`).
+- **Cause:** `g_vp_backing` (`dm/gfx/nvn/hle_nvn.c`) was a fixed 256-entry array (`VP_BACKING_N = 256`); once more than 256 physical backing spans were registered, `g_vp_backing_n` latched to `-1` (overflow), making `nvn_sparse_read_alias` return `1` unconditionally for the rest of the process.
+- **Fix:** replaced the fixed array with a dynamically growing sorted `vp_backing_span` array (`g_vp_backing`, `g_vp_backing_cap`) using binary search on insert/lookup so arbitrarily many sparse runs stay exact without overflowing.
+- **Check:** `t_sparse_copy` inserts 300 distinct physical backing spans and verifies that `nvn_sparse_read_alias` still distinguishes mapped backing spans from unmapped addresses (108 checks, 0 failed).
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md#found-on-this-game) (590+ sparse runs).
+
 ## Command memory
 
 ### Bound render targets outlive command recordings
@@ -802,6 +810,14 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** `nvn_tex_layout` decodes both nibbles for 3D and only the height nibble for 2D; a present byte of zero overrides automatic dimensions too (`pkg_layout` stores byte 0, with the width nibble of byte 1 above it, + 1). Level offsets and CPU / GPU deswizzling use those shared dimensions, reduced for smaller mips. Both linear flags use stride times pixel height, preserving row alignment and explicit strides.
 - **Check:** `t_tex_layout` covers nine driver-derived shapes; four fail before the fix. `t_tex` also decodes packaged 3D markers at independently calculated addresses and checks mip dimensions and offsets; `t_deswz_gpu` checks both packaged 3D layouts across six mips on Metal. For flag 0x200 see [Minimal texture layouts](#minimal-texture-layouts); linear compressed-texture uploads are outside these storage checks.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md): digitalhivehub's driver probes in [PR #11](https://github.com/seedds/nxnative/pull/11), ported through MacNativeGames `3c482a7` and [PR #201](https://github.com/seedds/nxnative/pull/201). Validated here with CPU and synthetic Mac GPU tests; packaged 3D / linear BC gameplay and the iPhone have not been rechecked.
+
+### Explicit one-GOB texture layouts
+
+- **Symptom:** the title logo and controller icons look like separated blocks while the rest of the scene draws correctly.
+- **Cause:** NVN2 texture flag `0x2000` selects one-GOB blocks for an ordinary block-linear texture. The host used the automatic block height. The 2048×1004 BC3 title texture occupies 2 MiB either way, so comparing allocation sizes could not detect the error.
+- **Fix:** use one GOB for the automatic layout when this flag is set. If `MINIMAL_LAYOUT` is also set, retain its rule that keeps the automatic height when both layouts use the same space. Explicit packaged layouts and sparse tile layouts retain precedence.
+- **Check:** SDK 22.2.0's layout code under Unicorn selected height 0 with `0x2000` and height 4 with either 0 or `0x2200` for the title texture. The offline probe supplied a synthetic sampled-texture kind after the layout calculation. Decoding the captured guest bytes at height 0 restored the logo, and the development host drew the title and menus correctly.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md).
 
 ### Minimal texture layouts
 
@@ -1413,6 +1429,14 @@ Games read this count as a position in their own command memory and size their h
 - **Cause:** the renderer reads a texture builder's storage back before it initializes the texture; the host had the texture's getters (`nvnTextureGetMemoryPool` / `Offset` / `RawStorageClass`) but not the builders'.
 - **Fix:** the texture, buffer and event builders return the pool and offset `SetStorage` stored (the pool getters return its address, as `nvnTextureGetMemoryPool` does; the [buffer and texture query declarations are now corrected](#builder-queries-return-pointers-and-retained-state); event queries still use `NVN_NOPROTO`), and the texture builder's raw storage class is the texture's (1): it only names the page kind a virtual pool maps (`NVNmappingRequest.storageClass`), which the host's virtual pools do not distinguish.
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (SDK 22, Frostbite's NVN renderer NRO).
+
+### Texture storage classes (`GetStorageClass`)
+
+- **Symptom:** out-of-memory error (`9`) inside the game's texture allocator, leaving `GXTexture+0x40` NULL and crashing at `main+0x18cb844` on boot (before the title screen) or at `main+0x2a23818` when loading the 3D world.
+- **Cause:** `nvnTextureBuilderGetStorageClass` and `nvnTextureGetStorageClass` both returned `0`. FromSoftware's NVN allocator (`main+0x2eec11c`) routes textures by storage class: `0x100` (`NVN_STORAGE_CLASS_BUFFER`) goes to its 2,176 MB main pool, the non-compressible 2D probe class (`256×256 RGBA8`) goes to its 512 MB fallback pool, and any other class allocates a dedicated `NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE` pool. Returning `0` for every texture dumped all compressible render targets, depth buffers, and streamed textures into the 512 MB pool (exhausting it on boot); separating NVN2 non-compressible block-linear from `0x100` still left the 2,176 MB pool unused and exhausted the 512 MB pool on world load. On Tegra Ampere (NVN2), pitch-linear and non-compressible block-linear share the unified generic storage class (`0x100`), whereas Maxwell (NVN1) separates pitch-linear (`0x100`) from non-compressible block-linear (`0x1FE`); compressible textures take distinct format/sample classes on both.
+- **Fix:** `nvn_tex_storage_class` (`dm/gfx/nvn/nvn_tex.c`) returns `0x100` for buffer/linear textures and (when `dm_sdk_ounce()` is set for NVN2) non-compressible block-linear textures, `0x1FE` for NVN1 non-compressible block-linear textures, and distinct classes for `NVN_TEXTURE_FLAGS_COMPRESSIBLE` keyed by depth/stencil format or color bytes-per-block and sample count. Both `nvnTextureBuilderGetStorageClass` and `nvnTextureGetStorageClass` call it.
+- **Check:** `make -C dm/gfx/tests GAME=0400F5802371E000 t_tex_layout && ./dm/gfx/tests/t_tex_layout`.
+- **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#found-on-this-game) (1.0.1, SDK 19.3.9, NVN2).
 
 ### `Map` of a pool without CPU access returns NULL
 
