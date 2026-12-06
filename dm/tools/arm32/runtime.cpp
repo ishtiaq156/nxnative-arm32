@@ -605,12 +605,15 @@ public:
         return it->second.pointer;
     }
     void* pointer(u32 address,size_t length,bool writable){
-        std::optional<GuestMemoryRead> lock;if(!thread().executing)lock.emplace(memory_mutex);
+        const bool executing=thread().executing;
+        std::optional<GuestMemoryRead> lock;if(!executing)lock.emplace(memory_mutex);
         if(!address && !length)return nullptr;
-        // During Run the direct-page epoch is protected by the mapping read
-        // lock. Only full, permission-checked pages are admitted; all other
-        // ranges (including cross-page writes) retain the original checks.
-        if(direct_memory && thread().executing && length && length<=4096-(address&4095u)){
+        // The mapping lock protects the direct-page epoch. A deferred host
+        // adapter may also reuse an already published epoch under an outer
+        // read lock. Nested readers may be inside a metadata writer, so
+        // they must use the ordinary checks even if the epoch still matches.
+        if(direct_memory && length && length<=4096-(address&4095u) &&
+            (executing || (lock->owns && direct_generation.load(std::memory_order_acquire)==memory_mutex.generation()))){
             auto* data=(*(writable?direct_writes:direct_reads))[address>>12];
             if(data)return data+(address&4095u);
         }

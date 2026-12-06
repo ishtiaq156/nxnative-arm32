@@ -2671,6 +2671,37 @@ pop {{r4, pc}}''', mutate=data)
         self.assertNotIn('authored size service invoked', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_deferred_host_pointer_respects_direct_page_permission_changes(self):
+        for direct in ('0', '1'):
+            for revoke in (False, True):
+                with self.subTest(direct=direct, revoke=revoke):
+                    tail = ('mov r1, r4\nmov r2, #0x1000\nmov r3, #1\nsvc #0x15\n'
+                            if revoke else '')
+                    r = self.callback_fixture('_ZN2nn2fs22QueryMountRomCacheSizeEPj', '''push {r4, r5, r6, lr}
+mov r1, #0x200000
+svc #1
+mov r4, r1
+movw r5, #0x820
+movt r5, #0x800
+ldr r5, [r5]
+mov r0, r4
+blx r5
+ldr r6, [r4]
+''' + tail + '''mov r0, r4
+blx r5
+ldr r0, [r4]
+add r0, r0, r6
+pop {r4, r5, r6, pc}''', env=dict(os.environ, DM_ARM32_DIRECT_MEMORY=direct))
+                    if revoke:
+                        self.assertNotEqual(r.returncode, 0, r.stderr)
+                        self.assertIn('transfer-memory owner permission denied', r.stderr)
+                        self.assertEqual(r.stderr.count('authored size service invoked'), 1, r.stderr)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertIn('returned r0=0x2000', r.stderr)
+                        self.assertEqual(r.stderr.count('authored size service invoked'), 2, r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_host_adapter_cannot_write_read_only_guest_code(self):
         r = self.callback_fixture('_ZN2nn2fs22QueryMountRomCacheSizeEPj', 'push {lr}\nmov r0, #0x8000000\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}')
         self.assertNotEqual(r.returncode, 0, r.stderr)
