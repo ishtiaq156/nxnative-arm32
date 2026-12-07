@@ -2753,6 +2753,65 @@ def gfpak_members(d, label):
         yield f'#{i}', data
 
 NLG_DICT = bytes.fromhex('5824f3a9')
+NLG1_DICT = (b'\x01\x01\x00\x00', b'\x07\x01\x00\x00')
+NLG1_PROGRAM = 0x1c01b400
+
+def nlg1_shaders(d, stem, label, out):
+    """Read the uncompressed revision-1 NLG archives used by Luigi's Mansion 2 HD.
+
+    Each variant has seven 16-byte chunk descriptors. Its first chunk is
+    the .data resource table and its fourth holds GPU resources. Program
+    records give a length and GPU-chunk offset, with a 0x80-byte prefix,
+    consecutive code areas and consecutive 0x880-byte control sections.
+    """
+    count, = field(d, '<I', 8, label)
+    variants, tables, names = field(d, '<HBB', 0x10, label)
+    chunks = 0x2c + 8 * variants
+    if not variants or (tables, names) != (2, 2) or count != 7 * variants or d[chunks + count * 16:] != b'.data\0.debug\0':
+        red(f'{label}: invalid revision-1 NLG index')
+    if os.path.exists(stem + '.patch'):
+        red(f'{label}: revision-1 NLG patches are not supported')
+    size = os.path.getsize(stem + '.data')
+    with open(stem + '.data', 'rb') as f:
+        for v in range(variants):
+            row = chunks + v * 7 * 16
+            table, table_size, stored, table_file = field(d, '<3I2xB', row, label)
+            gpu, gpu_size, gpu_stored, gpu_file = field(d, '<3I2xB', row + 3 * 16, label)
+            if table_file or gpu_file or stored or gpu_stored or table_size % 12 or max(table + table_size, gpu + gpu_size) > size:
+                red(f'{label}: invalid revision-1 NLG variant {v} chunks')
+            f.seek(table)
+            resources = f.read(table_size)
+            if len(resources) != table_size:
+                red(f'{label}: truncated revision-1 NLG variant {v} table')
+            for i, (kind, length, offset) in enumerate(struct.iter_unpack('<III', resources)):
+                if kind != NLG1_PROGRAM:
+                    continue
+                where = f'{label}#NLG1#var{v}:{i}@{offset:#x}'
+                if offset + length > gpu_size or length < 0x900:
+                    red(f'{where}: shader program lies outside the GPU chunk')
+                f.seek(gpu + offset)
+                program = f.read(length)
+                control = length
+                while control >= 0x900 and program[control - 0x880:control - 0x87c] == CTL_MAGIC:
+                    control -= 0x880
+                if len(program) != length or control == length:
+                    red(f'{where}: missing NLG shader control sections')
+                code = 0x80
+                for pos in range(control, length, 0x880):
+                    ctl = program[pos:pos + 0x880]
+                    code_length, = field(ctl, '<I', 0x704, where)
+                    if not code_length or code + code_length > control:
+                        red(f'{where}: shader code overlaps the control sections')
+                    cd = program[code:code + code_length]
+                    stage = glslc_stage(ctl, cd)
+                    why = check(where, stage, ctl, cd) if stage else 'unknown shader stage'
+                    if why:
+                        red(f'{where}: {why}')
+                    out.append((where, stage, ctl, cd))
+                    code += code_length
+                if code != control:
+                    red(f'{where}: shader code does not fill the program')
+
 def nlg_dict(d, label):
     """Next Level Games' archive index (Luigi's Mansion 3: '<name>.dict' beside '<name>.data', every RomFS file but the Wwise banks): u32 magic 0xa9f32458, u8 4, u8 1, u8 compressed,
     u8 0, u32 the largest stored chunk, u8 chunk count, u8 record count, u8 name count, u8 0; then one 0x18-byte record per variant {u32 hash, u16 top-level entry count of its
@@ -2804,6 +2863,7 @@ def nlg_shaders(path, label, out):
     Every variant whose files are in RomFS is read (the 13 even records; the odd ones point into '.nxpc', which is not shipped), and the shaders found pair by order (checked one by one)"""
     import zlib
     d = open(path, 'rb').read(); stem = path[:-len('.dict')]
+    if d[4:8] in NLG1_DICT: return nlg1_shaders(d, stem, label, out)
     if d[4:6] == NLG4_DICT: return nlg4_shaders(d, stem, label, out)
     comp, recs, chunks, names = nlg_dict(d, label)
     files = {i: open(stem + nm, 'rb').read() for i, nm in enumerate(names) if os.path.exists(stem + nm)}

@@ -87,5 +87,30 @@ class Archive(unittest.TestCase):
             self.assertEqual([(c.args[0], c.args[1]) for c in scan.call_args_list], [(b'\1' * 0x40 + bnsh, '/a.dict'), (body, '/a.dict.patch')])
 
 
+class RevisionOneArchive(unittest.TestCase):
+    def test_variant_program_stages_and_bounds(self):
+        vs, ps = code(0x100, 1), bytearray(code(0x200, 2))
+        struct.pack_into('<I', ps, 0x30, 5 << 10)
+        vc, pc = ctl(len(vs), 1), ctl(len(ps), 2)
+        program = bytes(0x80) + vs + ps + vc + pc
+        table = struct.pack('<3I', ss.NLG1_PROGRAM, len(program), 0x80)
+        data = table + bytes(0x100 - len(table)) + bytes(0x80) + program
+        chunks = bytearray(7 * 16)
+        struct.pack_into('<3I2xB', chunks, 0, 0, len(table), 0, 0)
+        struct.pack_into('<3I2xB', chunks, 3 * 16, 0x100, len(data) - 0x100, 0, 0)
+        index = ss.NLG_DICT + ss.NLG1_DICT[0] + struct.pack('<IIHBB', 7, 0, 1, 2, 2) + bytes(0x20)
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / 'material.dict'
+            source.write_bytes(index + chunks + b'.data\0.debug\0')
+            source.with_suffix('.data').write_bytes(data)
+            out = []
+            ss.nlg_shaders(str(source), '/material.dict', out)
+            self.assertEqual([(st, c, k) for _, st, c, k in out], [('vs', vc, vs), ('ps', pc, bytes(ps))])
+            self.assertEqual(ss.var_pairs(out), {(ss.skey(vc, vs), ss.skey(pc, ps))})
+            source.with_suffix('.data').write_bytes(struct.pack('<3I', ss.NLG1_PROGRAM, len(program), 0x81) + data[12:])
+            with self.assertRaisesRegex(SystemExit, 'shader program lies outside'):
+                ss.nlg_shaders(str(source), '/material.dict', [])
+
+
 if __name__ == '__main__':
     unittest.main()
