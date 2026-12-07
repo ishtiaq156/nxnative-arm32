@@ -1618,6 +1618,12 @@ int hle_signal_event_handle(uint32_t write_end) {   // Signal a host-made kernel
     g_unlock();
     return e != NULL;
 }
+void hle_clear_event_handle(uint32_t write_end) {
+    g_lock();
+    event_t *e = h_get(write_end, O_EVENT_W);
+    if (e) e->signaled = 0;
+    g_unlock();
+}
 uint64_t hle_system_event_binding(void *ev) {
     uint64_t id = 0;
     pthread_mutex_lock(&g_se_lock);

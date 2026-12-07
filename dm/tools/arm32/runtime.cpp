@@ -100,6 +100,7 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2oe31EnterExitRequestHandlingSectionEv",false},
     {"_ZN2nn2oe31LeaveExitRequestHandlingSectionEv",false},
     {"_ZN2nn2oe25TryPopNotificationMessageEPj",true,ServiceAdapter::Out32},
+    {"_ZN2nn2oe22PopNotificationMessageEv",true},
     {"_ZN2nn2oe24SetExpectedVolumeBalanceEff",false,ServiceAdapter::Float2},
     // Reuse the native engine's documented offline telemetry adaptation: no
     // Horizon prepo service exists on macOS and no reports are transmitted.

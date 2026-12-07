@@ -33,9 +33,21 @@ static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after t
 // (995 ms/s, 5-6 W on an iPhone). The count is read and the event set or cleared under g_mq_lock, so a push racing a pop cannot leave it cleared over a queued notification
 // (lock order g_mq_lock → G → g_se_lock; nothing takes g_mq_lock while holding G)
 static void *g_mq_ev;
+#ifdef DM_ARM32_RUNTIME
+// ARM32 waits on this kernel event through the shared scheduler. Its
+// notification consumer cannot call the native loader's SDK wait function.
+static uint32_t g_mq_read, g_mq_write;
+int svc_thread(int num, uint64_t *regs);
+#endif
 static void mq_ev_sync(void) {   // g_mq_lock held
-    if (!g_mq_ev) return;
-    if (g_mqn) hle_signal_system_event(g_mq_ev); else hle_clear_system_event(g_mq_ev);
+    if (g_mq_ev) {
+        if (g_mqn) hle_signal_system_event(g_mq_ev); else hle_clear_system_event(g_mq_ev);
+    }
+#ifdef DM_ARM32_RUNTIME
+    if (g_mq_write) {
+        if (g_mqn) hle_signal_event_handle(g_mq_write); else hle_clear_event_handle(g_mq_write);
+    }
+#endif
 }
 static void mq_push(uint32_t m) {
     pthread_mutex_lock(&g_mq_lock);
@@ -478,6 +490,21 @@ HLE_FORCE_DIRECT("_ZN2nn2oe22PopNotificationMessageEv", "system notification que
     unsigned (*try_pop)(uint32_t *) = (void *)h_oe_TryPopMsg_bs;
     uint32_t message;
     if (try_pop(&message)) return message;
+#ifdef DM_ARM32_RUNTIME
+    if (getenv("DM_ARM32")) {
+        pthread_mutex_lock(&g_mq_lock);
+        if (!g_mq_read) g_mq_read = hle_new_event(&g_mq_write);
+        uint32_t handle = g_mq_read;
+        mq_ev_sync();
+        pthread_mutex_unlock(&g_mq_lock);
+        do {
+            uint64_t regs[32] = {0, (uintptr_t)&handle, 1, UINT64_MAX};
+            if (!svc_thread(0x18, regs) || (regs[0] && regs[0] != 0xec01))
+                die("oe notification wait failed %#x", (uint32_t)regs[0]);
+        } while (!try_pop(&message));
+        return message;
+    }
+#endif
     void *(*get_event)(void) = (void *)h_oe_GetMsgEv_bs;
     void *event = get_event();
     void (*wait)(void *) = guest_sym("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE");
