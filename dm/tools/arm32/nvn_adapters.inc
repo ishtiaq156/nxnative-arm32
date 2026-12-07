@@ -532,6 +532,13 @@ NV_VOID(nvnCommandBufferSetCopyImageStride,nvn_typed<NVNcommandBuffer>(r[0],"com
 NV_32(nvnCommandBufferGetCopyRowStride,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"))
 NV_32(nvnCommandBufferGetCopyImageStride,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"))
 NV_VOID(nvnCommandBufferResolveDepthBuffer,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"))
+// NXNative's debug markers are no-ops. The host does not retain or inspect the labels.
+NV_VOID(nvnCommandBufferPushDebugGroupDynamic,OBJ(NVNcommandBuffer,"command buffer",0),r[1],nullptr)
+NV_VOID(nvnCommandBufferPushDebugGroupStatic,OBJ(NVNcommandBuffer,"command buffer",0),r[1],nullptr)
+NV_VOID(nvnCommandBufferPushDebugGroup,OBJ(NVNcommandBuffer,"command buffer",0),r[1],nullptr)
+NV_VOID(nvnCommandBufferInsertDebugMarkerDynamic,OBJ(NVNcommandBuffer,"command buffer",0),r[1],nullptr)
+NV_VOID(nvnCommandBufferInsertDebugMarkerStatic,OBJ(NVNcommandBuffer,"command buffer",0),r[1],nullptr)
+NV_VOID(nvnCommandBufferInsertDebugMarker,OBJ(NVNcommandBuffer,"command buffer",0),nullptr)
 NV_VOID(nvnCommandBufferPopDebugGroup,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"))
 NV_VOID(nvnCommandBufferPopDebugGroupId,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"),uint32_t(r[1]))
 NV_32(nvnCommandBufferIsRecording,nvn_typed<NVNcommandBuffer>(r[0],"command buffer"))
