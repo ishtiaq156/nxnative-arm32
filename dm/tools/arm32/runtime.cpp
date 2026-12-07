@@ -102,6 +102,17 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2oe25TryPopNotificationMessageEPj",true,ServiceAdapter::Out32},
     {"_ZN2nn2oe22PopNotificationMessageEv",true},
     {"_ZN2nn2oe24SetExpectedVolumeBalanceEff",false,ServiceAdapter::Float2},
+    {"_ZN2nn6socket10InitializeERKNS0_6ConfigE",true,ServiceAdapter::Ref32},
+    {"_ZN2nn4nifm10InitializeEv",true},
+    {"_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv",false},
+    {"_ZN2nn4nifm20CancelNetworkRequestEv",false},
+    {"_ZN2nn4nifm22IsNetworkRequestOnHoldEv",true},
+    {"_ZN2nn4nifm18IsNetworkAvailableEv",true},
+    {"_ZN2nn4nifm31HandleNetworkRequestErrorResultEv",true},
+    {"_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE",true,ServiceAdapter::Out32},
+    {"_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE",true,ServiceAdapter::Out32},
+    {"_ZN2nn3ssl10InitializeEv",true},
+    {"_ZN2nn3ssl8FinalizeEv",true},
     // Reuse the native engine's documented offline telemetry adaptation: no
     // Horizon prepo service exists on macOS and no reports are transmitted.
     {"_ZN2nn5prepo10InitializeEv",true},
