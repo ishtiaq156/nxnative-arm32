@@ -113,9 +113,16 @@ def main():
     report = {'stage': 'arm32-compile', 'guest_executed': False, 'playable_app_created': False,
               'dependencies': pins, 'dependency_patch': hashlib.sha256(subprocess.check_output(['git', '-C', str(deps/'dynarmic'), 'diff', 'HEAD', '--binary'])).hexdigest(),
               'compiler': digest(compiler), 'state_layout': layout, 'modules': {}}
+    # Keep the three established cache bases where they fit. Further
+    # modules share the remaining code region below Runtime's application heap.
+    end = 0
     for index, src in enumerate(modules):
         module = nso.read(src)
-        base = 0x08000000 + index * 0x10000000
+        preferred = 0x08000000 + min(index, 2) * 0x10000000
+        base = max(preferred, (end + 0xfff) & ~0xfff)
+        end = base + len(module.image) + module.bss
+        if end > 0x30000000:   # HeapBase in dm/tools/arm32/runtime.cpp
+            raise ValueError(f'ARM32 module {src.name} does not fit below the application heap')
         seeds = module_inputs(module, base)
         prefix = work / src.name
         image, entry, obj = Path(str(prefix) + '.image'), Path(str(prefix) + '.seeds'), Path(str(prefix) + '.a32obj')
