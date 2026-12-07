@@ -609,6 +609,41 @@ pop {r4, pc}""", env=dict(os.environ, DM_GLSLC_CAPTURE=str(self.root)),
         self.assertIn('returned r0=0x1', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_opus_decode_returns_a_32_bit_consumed_count(self):
+        symbol = '_ZN2nn5codec33DecodeOpusInterleavedWithHardwareEPNS0_23HardwareOpusDecoderTypeEPjPiPsjPKvj'
+        r = self.callback_fixture(symbol, """push {r4, lr}
+sub sp, sp, #16
+movw r4, #0x800
+movt r4, #0x800
+mov r0, #37
+str r0, [r4, #0x54]
+mov r0, #8
+str r0, [sp]
+add r0, r4, #0x80
+str r0, [sp, #4]
+mov r0, #17
+str r0, [sp, #8]
+add r0, r4, #0x40
+add r1, r4, #0x50
+add r2, r4, #0x58
+add r3, r4, #0x60
+ldr ip, [r4, #0x20]
+blx ip
+cmp r0, #0
+bne 1f
+ldr r0, [r4, #0x50]
+ldr r1, [r4, #0x54]
+add r0, r0, r1
+ldr r1, [r4, #0x58]
+add r0, r0, r1
+ldrh r1, [r4, #0x60]
+add r0, r0, r1
+1: add sp, sp, #16
+pop {r4, pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x51', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_native_memory_copy_spellings_return_guest_pointer_and_preserve_guards(self):
         for name in ('memcpy', 'memmove', '__aeabi_memcpy', '__aeabi_memcpy4',
                      '__aeabi_memcpy8', '__aeabi_memmove', '__aeabi_memmove4', '__aeabi_memmove8'):

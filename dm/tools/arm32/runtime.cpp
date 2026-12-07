@@ -73,7 +73,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -198,6 +198,15 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5audio41GetRequiredBufferSizeForPerformanceFramesERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
     {"_ZN2nn5audio32InitializeAudioRendererParameterEPNS0_22AudioRendererParameterE",false,ServiceAdapter::AudioInit},
     {"_ZN2nn5audio29InitializeAudioRendererConfigEPNS0_19AudioRendererConfigERKNS0_22AudioRendererParameterEPvj",true,ServiceAdapter::AudioConfig},
+    {"_ZN2nn5codec36GetHardwareOpusDecoderWorkBufferSizeEiii",true,ServiceAdapter::OpusWorkSize},
+    {"_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiPvji",true,ServiceAdapter::OpusInit,
+     "_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiPvmi"},
+    {"_ZN2nn5codec33DecodeOpusInterleavedWithHardwareEPNS0_23HardwareOpusDecoderTypeEPjPiPsjPKvj",true,ServiceAdapter::OpusDecode,
+     "_ZN2nn5codec33DecodeOpusInterleavedWithHardwareEPNS0_23HardwareOpusDecoderTypeEPmPiPsmPKvm"},
+    {"_ZN2nn5codec27FinalizeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeE",false,ServiceAdapter::OpusObject},
+    {"_ZN2nn5codec24ResetHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeE",false,ServiceAdapter::OpusObject},
+    {"_ZN2nn5codec32GetHardwareOpusDecoderSampleRateEPKNS0_23HardwareOpusDecoderTypeE",true,ServiceAdapter::OpusObject},
+    {"_ZN2nn5codec34GetHardwareOpusDecoderChannelCountEPKNS0_23HardwareOpusDecoderTypeE",true,ServiceAdapter::OpusObject},
     {"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvj",true,ServiceAdapter::AudioOpen,"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"},
     {"_ZN2nn6applet23GetAppletResourceUserIdEv",false,ServiceAdapter::Struct8Result0},
     {"_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf",false,ServiceAdapter::AudioDeviceVolume},
@@ -1170,6 +1179,41 @@ public:
                     const auto obj=r[0];
                     r[0]=guest_call_at(glslc_compile,{obj});
                     if(r[0])capture_glslc(obj);
+                    break;
+                }
+                case ServiceAdapter::OpusWorkSize:{
+                    size_t size=reinterpret_cast<size_t(*)(int,int,int)>(fn)(r[0],r[1],r[2]);
+                    if(size>UINT32_MAX)throw std::runtime_error("ARM32 Opus work size exceeds ABI");
+                    r[0]=size;break;
+                }
+                case ServiceAdapter::OpusInit:{
+                    GuestMemoryRead memory(memory_mutex);
+                    u32 size=read<u32>(r[13]),option=read<u32>(r[13]+4);
+                    void* decoder=pointer(r[0],8,true);
+                    void* work=pointer(r[3],size,true);
+                    r[0]=reinterpret_cast<int(*)(void*,int,int,void*,size_t,int)>(fn)(decoder,r[1],r[2],work,size,option);
+                    break;
+                }
+                case ServiceAdapter::OpusDecode:{
+                    GuestMemoryRead memory(memory_mutex);
+                    u32 out_size=read<u32>(r[13]),in=read<u32>(r[13]+4),in_size=read<u32>(r[13]+8);
+                    void* decoder=pointer(r[0],8,false);
+                    auto* samples=r[2]?static_cast<int*>(pointer(r[2],4,true)):nullptr;
+                    auto* out=r[3]?static_cast<int16_t*>(pointer(r[3],out_size,true)):nullptr;
+                    auto* packet=in?pointer(in,in_size,false):nullptr;
+                    const u32 count=r[1];
+                    if(count)pointer(count,4,true);
+                    size_t consumed=0;
+                    r[0]=reinterpret_cast<int(*)(void*,size_t*,int*,int16_t*,size_t,const void*,size_t)>(fn)(
+                        decoder,count?&consumed:nullptr,samples,out,out_size,packet,in_size);
+                    if(!r[0] && count)write<u32>(count,consumed);
+                    break;
+                }
+                case ServiceAdapter::OpusObject:{
+                    GuestMemoryRead memory(memory_mutex);
+                    void* decoder=pointer(r[0],8,!binding.returns_result);
+                    if(binding.returns_result)r[0]=reinterpret_cast<int(*)(const void*)>(fn)(decoder);
+                    else reinterpret_cast<void(*)(void*)>(fn)(decoder);
                     break;
                 }
                 case ServiceAdapter::AudioOutOpen:case ServiceAdapter::AudioOutList:

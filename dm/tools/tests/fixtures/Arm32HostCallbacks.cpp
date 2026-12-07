@@ -346,7 +346,15 @@ static int thread_service(int svc,uint64_t* r){
     default:throw std::runtime_error("unexpected authored thread SVC");
     }
 }
+static int opus_decode(void*,size_t* consumed,int* samples,int16_t* out,size_t out_size,const void* in,size_t in_size){
+    if(!consumed || !samples || !out || out_size!=8 || !in || in_size!=17)
+        throw std::runtime_error("authored Opus decode ABI mismatch");
+    *consumed=17;*samples=4;out[0]=23;
+    return 0;
+}
 static void* resolve(const char* name){
+    if(!strcmp(name,"_ZN2nn5codec33DecodeOpusInterleavedWithHardwareEPNS0_23HardwareOpusDecoderTypeEPmPiPsmPKvm"))
+        return reinterpret_cast<void*>(opus_decode);
     if(!strcmp(name,"_ZN2nn2sf4hipc31InitializeHipcServiceResolutionEv"))return reinterpret_cast<void*>(result_service);
     if(!strcmp(name,"_ZN2nn2oe10InitializeEv"))return reinterpret_cast<void*>(void_service);
     if(!strcmp(name,"_ZN2nn2oe25TryPopNotificationMessageEPj"))return reinterpret_cast<void*>(notification_service);
