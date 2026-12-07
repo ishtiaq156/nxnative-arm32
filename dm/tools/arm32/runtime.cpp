@@ -146,6 +146,7 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn3hid21ShowControllerSupportERKNS0_20ControllerSupportArgE",true,ServiceAdapter::HidControllerSupport},
     {"_ZN2nn3hid15GetNpadStyleSetERKj",true,ServiceAdapter::Ref32},
     {"_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE",false,ServiceAdapter::HidBindStyle},
+    {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj",false,ServiceAdapter::HidStateSingle},
     {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",false,ServiceAdapter::HidStateSingle},
     {"_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::MotionStateSingle},
     {"_ZN2nn3hid18SwapNpadAssignmentERKjS2_",false,ServiceAdapter::Ref32Pair},
