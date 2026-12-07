@@ -417,8 +417,14 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm"))return reinterpret_cast<void*>(result_service);
     return nullptr;
 }
+static void glslc_save(const char*,const uint8_t* output,uint32_t size){
+    if(size!=0x48 || memcmp(output,"\x91\x68\x86\x19",4))
+        throw std::runtime_error("authored GLSLC output ABI mismatch");
+    fprintf(stderr,"authored GLSLC output captured\n");
+}
 int main(int argc,char** argv){if(argc!=2)return 2;native_service_identity=true;dm_arm32_host host={clock_ns,log,progress,run,finish,resolve};
     if(getenv("ARM32_TEST_MOVIE"))host.movie_backend=movie_backend;
+    host.glslc_save=glslc_save;
     if(getenv("ARM32_TEST_INLINE_RECORD"))host.nvn_record_inline=record_inline;
     if(getenv("ARM32_TEST_THREADS")){host.init_thread=init_thread;host.thread_svc=thread_service;host.thread_backend=set_worker;}
     const char* mode=getenv("ARM32_TEST_BUFFER_MAP");

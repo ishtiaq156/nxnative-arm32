@@ -73,11 +73,12 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
 constexpr ServiceBinding ServiceBindings[] = {
+    {"glslcCompile",false,ServiceAdapter::GlslcCompile},
     {"memcpy",false,ServiceAdapter::MemoryCopy},{"memmove",false,ServiceAdapter::MemoryMove},
     {"memset",false,ServiceAdapter::MemorySet},
     {"__aeabi_memcpy",false,ServiceAdapter::MemoryCopy},
@@ -314,6 +315,8 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     // The module symbols are immutable once sorted and loaded. Keep their
     // original addresses separately from globals, which HLE may redirect.
     std::unordered_map<std::string_view,u32> original_exports;
+    const char* glslc_capture=getenv("DM_GLSLC_CAPTURE");
+    u32 glslc_compile=0;
     std::array<void*,std::size(ServiceBindings)> service_functions{};
     std::array<bool,std::size(ServiceBindings)> service_active{};
     struct NvnFunction{std::string name;void* pointer;bool printed=false;u64 tag=0;bool inline_state=false;unsigned cpu_map=0;u32 index=0;bool inline_record=false;};std::deque<NvnFunction> nvn_functions;
@@ -734,9 +737,16 @@ public:
             bool memory=binding.adapter>=ServiceAdapter::MemoryCopy;
             if(memory && !native_memory)continue;
             if(binding.adapter==ServiceAdapter::MovieDecoder && !host.movie_backend)continue;
+            const bool glslc=binding.adapter==ServiceAdapter::GlslcCompile;
+            if(glslc){
+                if(!host.glslc_save || !glslc_capture || !*glslc_capture)continue;
+                glslc_compile=lookup(binding.name);
+                if(!glslc_compile)continue;
+                log(std::string("glslc: run-time compile outputs are saved to ")+glslc_capture);
+            }
             if(globals.count(binding.name)){
                 auto fn=host.forced_symbol?host.forced_symbol(binding.native_name?binding.native_name:binding.name):nullptr;
-                if(!fn && !original && !memory)continue;
+                if(!fn && !original && !memory && !glslc)continue;
                 service_functions[i]=fn;service_active[i]=true;globals[binding.name]=ReturnPC+0x100+8*i;
                 log(std::string("ARM32 service adapter: ")+binding.name);
             }
@@ -1052,6 +1062,26 @@ public:
     #include "audio_adapters.inc"
     #include "audio_out_adapters.inc"
     #include "movie_adapters.inc"
+    void capture_glslc(u32 obj){
+        try{
+            GuestMemoryRead memory(memory_mutex);
+            const auto results=read<u32>(obj);
+            if(!results)return;
+            const auto status=read<u32>(results);
+            // AArch32 GLSLC's result uses 32-bit pointers and stores the compiled
+            // output at +8. The success and allocation-error bytes are unchanged.
+            const auto output=read<u32>(results+8);
+            if(!status || !output || !read<uint8_t>(status+0xc) || read<uint8_t>(status+0xd))return;
+            const auto* header=static_cast<const uint8_t*>(pointer(output,0x48,false));
+            u32 size;
+            memcpy(&size,header+0x44,sizeof(size));
+            const auto* data=size>=0x48 && size<=64u<<20
+                ? static_cast<const uint8_t*>(pointer(output,size,false)) : header;
+            host.glslc_save(glslc_capture,data,size);
+        }catch(const std::runtime_error& e){
+            log(std::string("[RED] glslc: cannot read ARM32 compile output: ")+e.what());
+        }
+    }
     bool memory_service(size_t i){
         auto& r=regs();auto kind=ServiceBindings[i].adapter;
         // AEABI set orders its length before its fill byte; C memset orders
@@ -1109,6 +1139,12 @@ public:
 
                 case ServiceAdapter::Float2:reinterpret_cast<void(*)(float,float)>(fn)(float_arg(0),float_arg(1));break;
                 case ServiceAdapter::MovieDecoder:movie_service(binding,fn,r);break;
+                case ServiceAdapter::GlslcCompile:{
+                    const auto obj=r[0];
+                    r[0]=guest_call_at(glslc_compile,{obj});
+                    if(r[0])capture_glslc(obj);
+                    break;
+                }
                 case ServiceAdapter::AudioOutOpen:case ServiceAdapter::AudioOutList:
                 case ServiceAdapter::AudioOutOp:case ServiceAdapter::AudioOutAppend:
                 case ServiceAdapter::AudioOutRelease:

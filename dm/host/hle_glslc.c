@@ -20,19 +20,16 @@ static void glslc_init(void) {
     }
 }
 
-static void capture(const void *obj) {
-    const uint8_t *const *res = *(const uint8_t *const *const *)obj;
-    if (!res || !res[0] || !res[1] || !res[0][0xc] || res[0][0xd]) return;
-    const uint8_t *out = res[1]; uint32_t n = *(const uint32_t *)(out + 0x44);
+void dm_glslc_save(const char *dir, const uint8_t *out, uint32_t n) {
     if (*(const uint32_t *)out != 0x19866891 || n < 0x48 || n > (64u << 20)) { LOG("[RED] glslc: unknown output header (magic %#x length %#x), not saved", *(const uint32_t *)out, n); return; }
     uint64_t h = 0xcbf29ce484222325ull; for (uint32_t i = 0; i < n; i++) h = (h ^ out[i]) * 0x100000001b3ull;
     char path[1024];
-    if (snprintf(path, sizeof path, "%s/%016llx.glslc", capture_dir, (unsigned long long)h) >= (int)sizeof path) {
+    if (snprintf(path, sizeof path, "%s/%016llx.glslc", dir, (unsigned long long)h) >= (int)sizeof path) {
         LOG("[RED] glslc: capture path is too long");
         return;
     }
     struct stat st; if (!stat(path, &st)) return;
-    mkdir(capture_dir, 0755);
+    mkdir(dir, 0755);
     // A capture can run on several game threads. Give each writer its own file and publish it only once it is complete.
     char tmp[sizeof path + sizeof ".partial.XXXXXX"];
     snprintf(tmp, sizeof tmp, "%s.partial.XXXXXX", path);
@@ -70,6 +67,10 @@ HLE_FORCE("glslcCompile", "run-time GLSL compile (the game's own GLSLC compiles 
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, glslc_init);
     uint8_t ok = glslc_compile(obj);
-    if (ok && capture_dir) capture(obj);
+    if (ok && capture_dir) {
+        const uint8_t *const *res = *(const uint8_t *const *const *)obj;
+        if (res && res[0] && res[1] && res[0][0xc] && !res[0][0xd])
+            dm_glslc_save(capture_dir, res[1], *(const uint32_t *)(res[1] + 0x44));
+    }
     return ok;
 }

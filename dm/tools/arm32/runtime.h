@@ -25,6 +25,7 @@ struct dm_arm32_host {
     void (*mark_host_thread)(void);
     void (*movie_backend)(const struct dm_movie_foreign_ops *);
     int (*nvn_record_inline)(const void*); // Proves one bounded record cannot call guest memory allocation.
+    void (*glslc_save)(const char*,const uint8_t*,uint32_t);
 };
 int dm_arm32_run(const char *directory, const struct dm_arm32_host *host, int validate_only);
 #ifdef __cplusplus

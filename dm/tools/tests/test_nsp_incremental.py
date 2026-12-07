@@ -1787,6 +1787,26 @@ class GlslcCapture(Base):
         self.assertTrue(nsp.GLSLC_KEYS.startswith('5:A'))   # the first press comes well within the run (GLSLC_SECS)
         self.assertEqual(sorted(p.name for p in (ex / 'glslc_capture').iterdir()), ['0123456789abcdef.glslc'])
 
+    def test_arm32_capture_boots_the_arm32_host_without_input(self):
+        ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        work, deps, patched = self.tmp / 'work', self.tmp / 'deps', self.tmp / 'patched'
+        g = game.Game(self.src)
+        host = work / 'tools/dmhost-arm32'
+        def boot(binary, modules, env, rd, log, secs, done):
+            self.assertEqual((binary, modules), (host, patched))
+            self.assertEqual((env['DM_ARM32'], env['DM_KEYS'], env['DM_AUDIO']), ('1', '', '0'))
+            self.assertFalse({'DM_ARM32_VALIDATE_ONLY', 'DM_WINDOW', 'DM_CTL', 'DM_KBD'} & env.keys())
+            self.assertEqual(Path(env['DM_SAVE']), rd / 'save')
+            log.write_text('[RED] shader 0123456789abcdef is not in the shader map\n')
+        inherited = dict.fromkeys(('DM_ARM32_VALIDATE_ONLY', 'DM_WINDOW', 'DM_CTL', 'DM_KBD'), '1')
+        with mock.patch.object(nsp, 'build_mac_arm32_host', return_value=host) as build, \
+             mock.patch.object(nsp, 'build_mac_host') as native, mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+            observed = nsp.capture_glslc(REPO, {'v0': ex}, 'v0', patched, work, inherited, logs, g, arm32_deps=deps)
+        build.assert_called_once_with(REPO, work, inherited, logs, g, deps)
+        native.assert_not_called()
+        self.assertEqual(observed, {'0123456789abcdef'})
+
     def test_interactive_capture_uses_the_profile_route_and_requires_an_output(self):
         with (self.src / 'game.tsv').open('a') as f:
             f.write('glslc_capture_route\t75\t18:L+R,21:A\tRacer\n')

@@ -25,6 +25,7 @@ void dm_system_event_backend(uint32_t (*)(void*,int,int),uint32_t (*)(const void
 static uint32_t arm32_init_thread(void) { void hid_keys_init(void);dm_loader_thread_keys_init();guest_thread_init();hid_keys_init();return svc_thread_main_init(); }
 extern int nvn_fmt_bpb(int,int*,int*);
 extern int nvn_arm32_record_inline(const void*);
+void dm_glslc_save(const char*,const uint8_t*,uint32_t);
 static void arm32_log(const char *s) { LOG("%s", s); }
 void *dm_pcmout_open(int);void dm_pcmout_start(void*);void dm_pcmout_close(void*);
 int dm_pcmout_append(void*,void*);void *dm_pcmout_released(void*);void dm_pcmout_wait(void*,int);
@@ -217,7 +218,7 @@ int main(int argc, char **argv) {
         g_t0_ns = proc_start_mono_ns(); flags_init();crash_install();
         {void crash_set_dump_hook(void (*)(void));void svc_thread_dump(void);crash_set_dump_hook(svc_thread_dump);}
         uint64_t guest_ns(void);
-        const struct dm_arm32_host bridge = {guest_ns, arm32_log, front_progress, front_run, front_guest_exit_status, dm_forced_symbol, arm32_init_thread, svc_thread, dm_system_event_backend, dm_foreign_sdk_image, dm_thread_foreign_entry, nvn_fmt_bpb, arm32_pcm_open, arm32_pcm_write, arm32_pcm_close, dm_thread_mark_host, dm_movie_foreign_backend, nvn_arm32_record_inline};
+        const struct dm_arm32_host bridge = {guest_ns, arm32_log, front_progress, front_run, front_guest_exit_status, dm_forced_symbol, arm32_init_thread, svc_thread, dm_system_event_backend, dm_foreign_sdk_image, dm_thread_foreign_entry, nvn_fmt_bpb, arm32_pcm_open, arm32_pcm_write, arm32_pcm_close, dm_thread_mark_host, dm_movie_foreign_backend, nvn_arm32_record_inline, dm_glslc_save};
         return dm_arm32_run(argv[1], &bridge, getenv("DM_ARM32_VALIDATE_ONLY") != NULL);
     }
 #endif

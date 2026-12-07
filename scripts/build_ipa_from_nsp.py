@@ -2390,7 +2390,7 @@ def host_stopped(log, rc, secs):   # a capture run whose host stopped by itself 
              + tail)
 
 
-def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
+def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g, *, arm32_deps=None):
     """A game that compiles some shaders at run time with its own GLSLC (Fire Emblem: Three Houses; profile_guess.py shader_sources), so no game file holds them. The game boots in the Mac host
     (headless and silent) with DM_GLSLC_CAPTURE (dm/host/hle_glslc.c), which writes each output to <version dir>/glslc_capture, where shader_split.py reads them; the outputs are the same on every run.
     dirs: {shader version: its extraction}; a folder that already holds every file the profile's shader map names is reused.
@@ -2403,7 +2403,7 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
         say(f'reusing the captured run-time shaders: {", ".join(str(d / "glslc_capture") for d in dirs.values())}')
         PROG.end('reused'); return
     if todo != [pkg_ver]: raise BuildError(f'the run-time shader capture runs the packed version {pkg_ver}\'s code; {", ".join(v for v in todo if v != pkg_ver)} needs a capture of its own')
-    secs, keys, keyboard = GLSLC_SECS, GLSLC_KEYS, ''
+    secs, keys, keyboard = GLSLC_SECS, GLSLC_KEYS if arm32_deps is None else '', ''
     route = g.get('glslc_capture_route', '')
     if route:
         duration, _, input_steps = route.partition('\t')
@@ -2412,7 +2412,10 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
             raise BuildError(f'{g.id}: glslc_capture_route needs seconds, DM_KEYS and optional keyboard text in separate columns')
         secs = int(duration)
     PROG.set(step='building the Mac host')
-    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    if arm32_deps is None:
+        host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    else:
+        host = build_mac_arm32_host(repo, work, env, logs, g, arm32_deps)
     d = dirs[pkg_ver]; cap, rd, log = d / 'glslc_capture.partial', work / 'tmp/glslc_run', logs / 'glslc_capture.log'
     rmtree(cap); rmtree(rd)
     for s in ('save', 'temp'): (rd / s).mkdir(parents=True)
@@ -2423,6 +2426,11 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
         shmap.write_text('# GLSLC capture: observe submitted shaders\n')
     # everything the run writes stays in <id>_build (DM_ROOT is already there): a fresh save and temporary storage, no shader libraries yet, the observation map (the host looks beside itself by default)
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(shmap), DM_GLSLC_CAPTURE=str(cap), DM_KEYS=keys)
+    if arm32_deps is not None:
+        henv['DM_ARM32'] = '1'
+        for setting in ('DM_ARM32_VALIDATE_ONLY', 'DM_WINDOW', 'DM_CTL', 'DM_KBD'):
+            henv.pop(setting, None)
+        henv['DM_AUDIO'] = '0'
     if keyboard: henv['DM_KBD'] = keyboard
     PROG.set(step='booting the game', done=0, total=len(want) if want else None, unit='shaders')
     say(f'booting the game in the Mac host to capture the shaders it compiles at run time → {d / "glslc_capture"}')
@@ -3743,6 +3751,25 @@ def prepare_acnh_ios_variant(work, package, game, patched, speedfix, env):
     return out
 
 
+def build_mac_arm32_host(repo, work, env, logs, g, arm32_deps):
+    from pack_arm32_app import build_runtime
+    PROG.set(step='ARM32 execution bridge')
+    try:
+        runtime = build_runtime(arm32_deps, work / 'arm32', lambda cmd, log: run(cmd, logs / log, env=env), min(int(env['J']), 6))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise BuildError(f'ARM32 execution bridge: {e}') from e
+    PROG.set(step='linking ARM32 host')
+    host_dir = repo / 'dm/host'
+    run(['/usr/bin/make', '-s', f'GAME={g.id}', f'PYTHON={sys.executable}', f'ARM32_LIB_DIR={runtime}', 'arm32_host'],
+        logs / 'mac_host_build.log', env=env, cwd=host_dir)
+    host = work / 'tools/dmhost-arm32'
+    host.parent.mkdir(parents=True, exist_ok=True)
+    part = host.with_suffix('.partial')
+    shutil.copy2(host_dir / f'gen/{g.id}/dmhost-arm32', part)
+    os.replace(part, host)
+    return host
+
+
 def mac_host(py, repo, work, env, logs, g, *, arm32_modules=None, arm32_deps=None):
     """The stage "Mac host" of a Mac-only build or a Mac app (PLATFORM 'mac', 'mac-app'): the Mac host for the profile (build_mac_host, into <id>_build/tools/dmhost, where the run-time captures
     build it too; DM_GAMES_DIR / DM_GAMES_FIRST in env pick a provisional or derived profile) and the button-icon font the host gives a game for the Nintendo extension shared font
@@ -3751,21 +3778,7 @@ def mac_host(py, repo, work, env, logs, g, *, arm32_modules=None, arm32_deps=Non
     if arm32_modules is None:
         host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     else:
-        from pack_arm32_app import build_runtime
-        PROG.set(step='ARM32 execution bridge')
-        try:
-            runtime = build_runtime(arm32_deps, work / 'arm32', lambda cmd, log: run(cmd, logs / log, env=env), min(int(env['J']), 6))
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
-            raise BuildError(f'ARM32 execution bridge: {e}') from e
-        PROG.set(step='linking ARM32 host')
-        host_dir = repo / 'dm/host'
-        run(['/usr/bin/make', '-s', f'GAME={g.id}', f'PYTHON={py}', f'ARM32_LIB_DIR={runtime}', 'arm32_host'],
-            logs / 'mac_host_build.log', env=env, cwd=host_dir)
-        host = work / 'tools/dmhost-arm32'
-        host.parent.mkdir(parents=True, exist_ok=True)
-        part = host.with_suffix('.partial')
-        shutil.copy2(host_dir / f'gen/{g.id}/dmhost-arm32', part)
-        os.replace(part, host)
+        host = build_mac_arm32_host(repo, work, env, logs, g, arm32_deps)
         PROG.set(step='validating ARM32 modules')
         run([host, arm32_modules], logs / 'validate_arm32.log', env=dict(env, DM_ARM32='1', DM_ARM32_VALIDATE_ONLY='1'))
     PROG.set(step='shared fonts')
@@ -4622,7 +4635,7 @@ def _main(args, cleanup):
     glcap = gfx == 'gl' and not src.get('gl_fixed', (False,))[0] and (src['gl_capture'][0] or bool(gl_want))
     nvn_gl = gfx == 'nvn' and bool(gl_want)   # NVN presents, with run-time GLSL for a second renderer in the same program
     uedec = gfx == 'nvn' and src['ue_decode'][0]   # Unreal Engine shaders, Oodle-compressed in the paks' shader code archives, decoded in the Mac host (decode_ue_shaders)
-    if arm32 and (glslc or vkcap or glcap or nvn_gl or uedec or src['oodle_packs'][0] or src['ue_legacy'][0]):
+    if arm32 and (vkcap or glcap or nvn_gl or uedec or src['oodle_packs'][0] or src['ue_legacy'][0]):
         raise BuildError('this ARM32 build needs a runtime shader capture or decoder that the ARM32 builder does not yet support')
     if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): vk_shaders.py translates the shaders instead of the NVN shader chain')
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
@@ -4678,7 +4691,8 @@ def _main(args, cleanup):
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     if not arm32 and (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
         PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
-    observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
+    observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g,
+                                   arm32_deps=arm32_deps if arm32 else None) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
     sh = work / 'shader'
     if gfx == 'none':

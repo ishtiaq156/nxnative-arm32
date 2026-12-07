@@ -562,6 +562,28 @@ bx lr""", extended=True)
         return subprocess.run([CALLBACK_HOST, str(self.root)], capture_output=True, text=True, timeout=30, env=env)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_glslc_capture_calls_the_original_and_reads_32_bit_results(self):
+        def layout(image):
+            struct.pack_into('<II', image, 0xf0, 0xe3a00001, 0xe12fff1e)  # return true
+            struct.pack_into('<I', image, 0x850, 0x8000860)
+            struct.pack_into('<III', image, 0x860, 0x8000880, 0, 0x80008a0)
+            image[0x88c] = 1
+            struct.pack_into('<I', image, 0x8a0, 0x19866891)
+            struct.pack_into('<I', image, 0x8e4, 0x48)
+        r = self.callback_fixture('glslcCompile', """push {r4, lr}
+movw r0, #0x850
+movt r0, #0x800
+movw r3, #0x820
+movt r3, #0x800
+ldr r3, [r3]
+blx r3
+pop {r4, pc}""", env=dict(os.environ, DM_GLSLC_CAPTURE=str(self.root)),
+                                  mutate=layout, extra_seeds=(0xf0,))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored GLSLC output captured', r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_native_memory_copy_spellings_return_guest_pointer_and_preserve_guards(self):
         for name in ('memcpy', 'memmove', '__aeabi_memcpy', '__aeabi_memcpy4',
                      '__aeabi_memcpy8', '__aeabi_memmove', '__aeabi_memmove4', '__aeabi_memmove8'):
