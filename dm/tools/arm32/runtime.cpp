@@ -148,6 +148,9 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE",true,ServiceAdapter::MotionStates},
     {"_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",true,ServiceAdapter::HidHandles},
     {"_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",true,ServiceAdapter::HidHandles},
+    {"_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE",false,ServiceAdapter::Ref32Pair},
+    {"_ZN2nn3hid25EnableSixAxisSensorFusionERKNS0_19SixAxisSensorHandleEb",false,ServiceAdapter::SelfInt},
+    {"_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::Ref32},
     {"_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::Ref32},
     {"_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE",false,ServiceAdapter::Ref32},
     {"_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",false,ServiceAdapter::VibrationValue},
@@ -1127,7 +1130,12 @@ public:
                 case ServiceAdapter::Self:
                     if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],4,false));
                     else reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],4,false));break;
-                case ServiceAdapter::SelfInt:r[0]=reinterpret_cast<u32(*)(void*,int)>(fn)(pointer(r[0],4,false),r[1]);break;
+                case ServiceAdapter::SelfInt:{
+                    auto* self=pointer(r[0],4,false);
+                    if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(void*,int)>(fn)(self,r[1]);
+                    else reinterpret_cast<void(*)(const void*,u32)>(fn)(self,r[1]);
+                    break;
+                }
                 case ServiceAdapter::SelfUid:r[0]=reinterpret_cast<u32(*)(void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],16,false));break;
                 case ServiceAdapter::MiiGet:{
                     int count=int32_t(r[3]);if(count<0 || count>1024)throw std::runtime_error("invalid ARM32 Mii count");
