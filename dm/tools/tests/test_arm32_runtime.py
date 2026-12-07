@@ -2727,6 +2727,29 @@ pop {r4, pc}''')
         self.assertEqual(r.stderr.count('authored account close passed'), 1)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_get_last_opened_user_writes_only_the_uid(self):
+        r = self.callback_fixture('_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE', """push {r4, lr}
+sub sp, sp, #24
+mov r0, #37
+str r0, [sp, #16]
+mov r0, sp
+movw r4, #0x820
+movt r4, #0x800
+ldr ip, [r4]
+blx ip
+cmp r0, #0
+bne 1f
+ldrb r0, [sp]
+ldrb r1, [sp, #15]
+add r0, r0, r1
+ldr r1, [sp, #16]
+add r0, r0, r1
+1: add sp, sp, #24
+pop {r4, pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x135', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_filesystem_priority_and_access_log_mask(self):
         r = self.callback_fixture('_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE')
         self.assertEqual(r.returncode, 0, r.stderr)

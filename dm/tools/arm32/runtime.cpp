@@ -73,7 +73,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,TouchStates16,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,TouchStates16,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,UidOut,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -194,6 +194,7 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE",true,ServiceAdapter::UserTryOpen},
     {"_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE",true,ServiceAdapter::UserOpenUid},
     {"_ZN2nn7account9CloseUserERKNS0_10UserHandleE",false,ServiceAdapter::UserClose},
+    {"_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE",true,ServiceAdapter::UidOut},
     {"_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE",true,ServiceAdapter::UserId},
     {"_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
     {"_ZN2nn5audio29IsValidAudioRendererParameterERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
@@ -1327,6 +1328,14 @@ public:
                 }
                 case ServiceAdapter::UidRef:
                     r[0]=reinterpret_cast<u32(*)(const void*)>(fn)(pointer(r[0],16,false));break;
+                case ServiceAdapter::UidOut:{
+                    GuestMemoryRead memory(memory_mutex);
+                    void* out=pointer(r[0],16,true);
+                    std::array<u64,2> uid{};
+                    r[0]=reinterpret_cast<u32(*)(void*)>(fn)(uid.data());
+                    if(!r[0])memcpy(out,uid.data(),sizeof(uid));
+                    break;
+                }
                 case ServiceAdapter::AppUid:{
                     u64 app=u64(r[0])|(u64(r[1])<<32);
                     r[0]=reinterpret_cast<u32(*)(u64,const void*)>(fn)(app,pointer(r[2],16,false));break;
