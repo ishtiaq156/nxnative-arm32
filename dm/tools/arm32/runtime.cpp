@@ -259,6 +259,8 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2vi19SetLayerScalingModeEPNS0_5LayerENS0_11ScalingModeE",true,ServiceAdapter::ViScaling},
     {"_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE",false,ServiceAdapter::ViReleaseDisplay},
     {"_ZN2nn2vi12DestroyLayerEPNS0_5LayerE",false,ServiceAdapter::ViReleaseLayer},
+    {"_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvj",false,ServiceAdapter::BufferSize2,
+     "_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm"},
     {"_ZN2nv18InitializeGraphicsEPvj",false,ServiceAdapter::BufferSize2,"_ZN2nv18InitializeGraphicsEPvm"},
     {"_ZN2nv16FinalizeGraphicsEv",false},{"_ZN2nv22DumpGraphicsMemoryInfoEv",false},
     {"_ZN2nv21GetGraphicsMemoryInfoEPNS_10MemoryInfoE",false,ServiceAdapter::OutMemoryInfo},
