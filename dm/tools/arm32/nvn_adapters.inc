@@ -14,8 +14,10 @@ switch(tag){
 // other adapters; ordinary state/recording calls need not scan these names.
 case nvn_tag("nvnDeviceGetProcAddress"):
     if(name!="nvnDeviceGetProcAddress")break;
-    {auto text=string(r[1]);auto* device=nvn_object(r[0],"device",0x3000);
-     r[0]=nvn_function(text,reinterpret_cast<void*(*)(const void*,const char*)>(fn)(device,text.c_str()));return;}
+    // Bootstrap loads the initialization functions before the device exists.
+    // The native lookup is independent of the device pointer.
+    {auto text=string(r[1]);
+     r[0]=nvn_function(text,reinterpret_cast<void*(*)(const void*,const char*)>(fn)(nullptr,text.c_str()));return;}
 case nvn_tag("nvnDeviceBuilderSetDefaults"):
     if(name!="nvnDeviceBuilderSetDefaults")break;
     {auto* builder=nvn_object(r[0],"device builder",64,true);reinterpret_cast<void(*)(void*)>(fn)(builder);return;}
