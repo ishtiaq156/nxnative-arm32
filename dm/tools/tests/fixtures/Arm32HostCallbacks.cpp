@@ -80,6 +80,11 @@ static uint32_t system_data_mount(const char* name,uint64_t id,unsigned char* ca
 }
 static uint64_t language_service(){return 0x53552d6e65ull;}
 static uint64_t language_make(uint32_t language){return 0x1122334400000000ull|language;}
+static uint32_t time_snapshot(void* out){memset(out,0x19,0xd0);return 0;}
+static int64_t time_snapshot_diff(const uint8_t* a,const uint8_t* b){
+    if(a[0xcf]!=0x19 || b[0xcf]!=0x19)throw std::runtime_error("clock snapshot ABI mismatch");
+    return 0x20000002a;
+}
 static uint32_t time_posix(void* out){uint64_t t=0x123456789abcdef0ull;memcpy(out,&t,8);return 0;}
 struct AudioOutTestDesc{void* next;void* ptr;uint64_t cap,size,offset;};
 static void* audio_out_key=nullptr;
@@ -394,6 +399,8 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm"))return reinterpret_cast<void*>(system_data_mount);
     if(!strcmp(name,"_ZN2nn2oe18GetDesiredLanguageEv"))return reinterpret_cast<void*>(language_service);
     if(!strcmp(name,"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE"))return reinterpret_cast<void*>(language_make);
+    if(!strcmp(name,"_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_"))return reinterpret_cast<void*>(time_snapshot);
+    if(!strcmp(name,"_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_"))return reinterpret_cast<void*>(time_snapshot_diff);
     if(!strcmp(name,"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE"))return reinterpret_cast<void*>(time_posix);
     if(!strcmp(name,"_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi"))return reinterpret_cast<void*>(movie_ctor);
     if(!strcmp(name,"_ZN5movie7Decoder20RegisterClientEventsEPNS_13DecoderEventsE"))return reinterpret_cast<void*>(movie_events);

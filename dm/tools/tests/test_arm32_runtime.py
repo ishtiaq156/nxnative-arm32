@@ -2603,6 +2603,35 @@ pop {r4-r6, pc}''')
         self.assertIn('returned r0=0x444444cc', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_clock_snapshot_and_hidden_time_span_output(self):
+        r = self.callback_fixture([
+            '_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_',
+            '_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_',
+        ], """push {r4, lr}
+sub sp, sp, #0xe0
+mov r0, #37
+str r0, [sp, #0xd0]
+movw r4, #0x820
+movt r4, #0x800
+mov r0, sp
+ldr ip, [r4]
+blx ip
+mov r1, sp
+mov r2, sp
+add r0, sp, #0xd8
+ldr ip, [r4, #4]
+blx ip
+ldr r0, [sp, #0xd8]
+ldr r1, [sp, #0xdc]
+add r0, r0, r1
+ldr r1, [sp, #0xd0]
+add r0, r0, r1
+add sp, sp, #0xe0
+pop {r4, pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x51', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_language_comparison_adapts_both_reference_orders(self):
         for reverse, name in ((False, '_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE'),
                               (True, '_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE')):

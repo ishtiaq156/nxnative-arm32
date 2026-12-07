@@ -73,7 +73,7 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,TouchStates16,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,UidOut,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,TouchStates16,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,TimeSnapshot,TimeUserDiff,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,UidOut,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
@@ -126,6 +126,8 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE",true,ServiceAdapter::TimePosixOut},
     {"_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE",true,ServiceAdapter::TimeCalendar},
     {"_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE",false,ServiceAdapter::TimeCalendarUtc},
+    {"_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_",true,ServiceAdapter::TimeSnapshot},
+    {"_ZN2nn4time48CalculateStandardUserSystemClockDifferenceByUserERKNS0_13ClockSnapshotES3_",false,ServiceAdapter::TimeUserDiff},
     {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE",false,ServiceAdapter::Struct8Result1},
     {"_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE",true,ServiceAdapter::LanguageCompare},
     {"_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE",true,ServiceAdapter::LanguageCompareReverse},
@@ -1270,6 +1272,22 @@ public:
                     // CalendarTime is an eight-byte aggregate returned through hidden r0 on AAPCS32.
                     u32 out=r[0];pointer(out,8,true);
                     u64 value=reinterpret_cast<u64(*)(const void*)>(fn)(pointer(r[1],8,false));write<u64>(out,value);break;
+                }
+                case ServiceAdapter::TimeSnapshot:case ServiceAdapter::TimeUserDiff:{
+                    // The SDK snapshot is 0xd0 bytes on both architectures.
+                    constexpr size_t snapshot_size=0xd0;
+                    GuestMemoryRead memory(memory_mutex);
+                    if(binding.adapter==ServiceAdapter::TimeSnapshot){
+                        r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],snapshot_size,true));
+                    }else{
+                        // TimeSpan returns through a hidden pointer in r0 on AArch32.
+                        u32 out=r[0];
+                        pointer(out,sizeof(int64_t),true);
+                        auto* before=pointer(r[1],snapshot_size,false);
+                        auto* after=pointer(r[2],snapshot_size,false);
+                        write<int64_t>(out,reinterpret_cast<int64_t(*)(const void*,const void*)>(fn)(before,after));
+                    }
+                    break;
                 }
                 case ServiceAdapter::LanguageCompare:case ServiceAdapter::LanguageCompareReverse:{
                     bool reverse=binding.adapter==ServiceAdapter::LanguageCompareReverse;
