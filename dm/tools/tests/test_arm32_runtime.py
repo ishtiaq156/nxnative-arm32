@@ -499,6 +499,37 @@ bx lr''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0x63', r.stderr)
 
+    def test_stack_alias_borrows_writable_module_pages(self):
+        self.fixture("""movw r4, #0x1000
+movt r4, #0x800
+mov r5, #0xf9000000
+mov r6, #0x1000
+mov r0, #19
+str r0, [r4]
+mov r0, r5
+mov r1, r4
+mov r2, r6
+svc #4
+cmp r0, #0
+bxne lr
+mov r1, #0x200000
+svc #1
+cmp r0, #0
+bxne lr
+ldr r3, [r5]
+add r3, r3, #23
+str r3, [r5]
+mov r0, r5
+mov r1, r4
+mov r2, r6
+svc #5
+cmp r0, #0
+ldreq r0, [r4]
+bx lr""", extended=True)
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
     def test_stack_alias_revokes_access_through_original_heap_mapping(self):
         self.fixture('mov r1, #0x200000\nsvc #1\nmov r4, r1\nmov r0, #0xf9000000\nmov r2, #0x1000\nsvc #4\nldr r0, [r4]\nbx lr')
         r = self.boot()

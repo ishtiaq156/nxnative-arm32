@@ -1532,15 +1532,22 @@ public:
         try{
             if(verbose_trace||svc_printed.insert(svc).second)log("ARM32 SVC "+hex(svc)+" pc="+hex(pc)+" r0="+hex(r[0])+" r1="+hex(r[1])+" r2="+hex(r[2])+" r3="+hex(r[3]));
             switch(svc){
-            case 0x04:{ // MapMemory borrows heap pages as a stack, retaining their physical bytes.
+            case 0x04:{ // MapMemory borrows heap or writable module pages as a stack.
                 u32 destination=r[0],source=r[1],size=r[2];
                 if((destination|source)&4095){r[0]=0xcc01;return;}
                 if(!size || size&4095){r[0]=0xca01;return;}
-                if(destination<StackBase || u64(destination)+size>ReturnPC || source<HeapBase || u64(source)+size>u64(HeapBase)+heap_size){r[0]=0xd401;return;}
+                if(destination<StackBase || u64(destination)+size>ReturnPC){r[0]=0xd401;return;}
+                const auto* backing=region(source,size);
+                const bool application_pages=backing && (backing->base==HeapBase ||
+                    std::any_of(modules.begin(),modules.end(),[&](const Module& m){
+                        return m.memory==backing && source>=u64(m.base)+m.data_start;
+                    }));
+                if(!application_pages){r[0]=0xd401;return;}
                 for(auto& [base,region]:regions)if(u64(destination)<u64(base)+region->size && u64(destination)+size>base){r[0]=0xd401;return;}
                 for(auto& [h,t]:transfers)if(u64(source)<u64(t.base)+t.size && u64(source)+size>t.base){r[0]=0xd401;return;}
-                try{transfer_access(source,size,true);}catch(const std::runtime_error&){r[0]=0xd401;return;}
-                auto* memory=static_cast<uint8_t*>(pointer(source,size,true));
+                uint8_t* memory;
+                try{memory=static_cast<uint8_t*>(pointer(source,size,true));}
+                catch(const std::runtime_error&){r[0]=0xd401;return;}
                 map(destination,size,3,"mapped stack",memory);stack_aliases.emplace(destination,StackAlias{source,size});r[0]=0;return;
             }
             case 0x05:{
@@ -1585,7 +1592,7 @@ public:
                     if(end<=address)lo=std::max(lo,end);else if(t.base>address)hi=std::min(hi,u64(t.base));
                 }
                 for(auto& [destination,a]:stack_aliases){u64 end=u64(a.source)+a.size;
-                    if(address>=a.source && address<end){lo=a.source;hi=end;state=5;permission=0;attribute=1;break;}
+                    if(address>=a.source && address<end){lo=a.source;hi=end;permission=0;attribute=1;break;}
                     if(end<=address)lo=std::max(lo,end);else if(a.source>address)hi=std::min(hi,u64(a.source));
                 }
                 u32 output=r[0];write<u64>(output,lo);write<u64>(output+8,hi-lo);
@@ -1642,7 +1649,7 @@ public:
                 u32 size=r[1];if(size>HeapCapacity){r[0]=0xd001;return;}if(size&0x1fffff)throw std::runtime_error("invalid ARM32 heap alignment");
                 if(!regions.count(HeapBase))map(HeapBase,HeapCapacity,3,"application heap");
                 for(auto& [h,t]:transfers)if(u64(t.base)+t.size>u64(HeapBase)+size){r[0]=0xd401;return;}
-                for(auto& [destination,a]:stack_aliases)if(u64(a.source)+a.size>u64(HeapBase)+size){r[0]=0xd401;return;}
+                for(auto& [destination,a]:stack_aliases)if(a.source>=HeapBase && u64(a.source)+a.size>u64(HeapBase)+size){r[0]=0xd401;return;}
                 // Decommitting reclaimed pages also guarantees zero-filled regrowth.
                 if(size<heap_size){auto& region=*regions.at(HeapBase);if(mmap(region.data+size,heap_size-size,PROT_READ|PROT_WRITE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==MAP_FAILED)throw std::runtime_error("heap decommit failed");}
                 heap_size=size;r[0]=0;r[1]=HeapBase;return;
