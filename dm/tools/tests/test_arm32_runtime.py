@@ -246,6 +246,34 @@ bx lr''')
         self.assertLess(r.stderr.index('subsdk0: DT_INIT'), r.stderr.index('main: DT_INIT'))
         self.assertIn('returned r0=0x7', r.stderr)
 
+    def test_newer_start_receives_rtld_finalizers_on_the_stack(self):
+        def lifecycle(image, main):
+            struct.pack_into('<6I', image, 0x120, 12, 0x60 if main else 0x40,
+                             13, 0x60 if main else 0x40, 0, 0)
+            if main:
+                symbol = b'\0_ZN2nn4init5StartEjjPFvvES2_S2_\0'
+                image[0x200:0x200+len(symbol)] = symbol
+            else:
+                struct.pack_into('<IIIBBH', image, 0x410, 1, 0, 0, 0x10, 0, 0)
+        self.fixture("""push {r4, lr}
+ldr r4, [sp, #8]
+blx r2
+blx r3
+blx r4
+mov r0, #42
+pop {r4, pc}
+nop
+nop
+bx lr""", lambda image: lifecycle(image, True), name='main', extra_seeds=(0x60,))
+        self.fixture('bx lr', lambda image: lifecycle(image, False), name='sdk', base=0x18000000, append=True)
+        self.fixture('bx lr', lambda image: lifecycle(image, False), name='subsdk0', base=0x28000000, append=True)
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        order = ['rtld initialization callback', 'sdk: DT_INIT', 'subsdk0: DT_INIT', 'main: DT_INIT',
+                 'main: DT_FINI', 'subsdk0: DT_FINI', 'sdk: DT_FINI', 'returned r0=0x2a']
+        positions = [r.stderr.index(line) for line in order]
+        self.assertEqual(positions, sorted(positions))
+
     def test_read_only_module_write_stops(self):
         self.fixture('mov r0, #0x8000000\nstr r0, [r0]\nbx lr')
         r = self.boot()

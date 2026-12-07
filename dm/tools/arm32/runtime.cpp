@@ -43,7 +43,7 @@ using u32=uint32_t; using u64=uint64_t;
 constexpr u32 HeapBase=0x30000000,HeapCapacity=0xc0000000,ThreadLocalBase=0xf0000000,StackBase=0xf8000000;
 constexpr u32 NvnCallBase=0xf2000000;
 constexpr u32 ObjectTokenBase=0xf1000000;
-constexpr u32 ReturnPC=0xffe00000, CallbackA=ReturnPC+16, CallbackB=ReturnPC+32;
+constexpr u32 ReturnPC=0xffe00000, CallbackA=ReturnPC+16, CallbackB=ReturnPC+32, CallbackC=ReturnPC+80;
 // Frequent graphics calls leave the core after only a few guest instructions.
 // A 100k-instruction rival slice between every such call starved the frame
 // thread for seconds. Short, FIFO turns bound that latency without guest sleeps.
@@ -346,7 +346,7 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     Dynarmic::ExclusiveMonitor monitor{4};
     std::unique_ptr<Dynarmic::A32::Jit> cpu,audio_cpu;std::array<std::unique_ptr<Dynarmic::A32::Jit>,2> worker_cpus;
     u64 imported=0,cached_total=0;std::atomic<u64> ticks{0},code_reads{0},module_code_reads{0};
-    enum class Event{None,Return,Initializers,HostService,Kernel,AudioLoop,MovieLoop};
+    enum class Event{None,Return,Initializers,Finalizers,HostService,Kernel,AudioLoop,MovieLoop};
     struct ThreadState{
         CoreTurnQueue::Waiter turn_waiter;
         Dynarmic::A32::Jit* core=nullptr;unsigned core_index=0;
@@ -760,7 +760,7 @@ public:
         map(ObjectTokenBase,65536,1,"native object tokens");
         map(NvnCallBase,65536,5,"NVN call adapters");
         auto& trampoline=map(ReturnPC,4096,5,"host return callbacks");
-        for(unsigned i=0;i<5;i++){u32 code[]={0xefffff00u+i,0xe12fff1e};memcpy(trampoline.data+i*16,code,8);}
+        for(unsigned i=0;i<6;i++){u32 code[]={0xefffff00u+i,0xe12fff1e};memcpy(trampoline.data+i*16,code,8);}
         for(size_t i=0;i<service_functions.size();i++)if(service_active[i]) {
             u32 code[]={0xefff0100u+u32(i),0xe12fff1e};memcpy(trampoline.data+0x100+8*i,code,8);
         }
@@ -820,10 +820,17 @@ public:
             if(event==Event::Kernel){event=Event::None;dispatch_svc(t.pending_kernel);continue;}
             if(event==Event::HostService){event=Event::None;if(pending_nvn)invoke_nvn(pending_service);else invoke_service(pending_service);continue;}
             if(event==Event::Initializers){
-                auto saved=regs();auto ext=extregs();auto cpsr=this->cpsr(),fpscr=this->fpscr();event=Event::None;
                 // Horizon initializes dependencies before their consumers.
-                for(auto it=modules.rbegin();it!=modules.rend();++it){auto& m=*it;if(m.dynamic[12]){log(m.name+": DT_INIT");call(m.base+m.dynamic[12]);}}
-                regs()=saved;extregs()=ext;set_cpsr(cpsr);set_fpscr(fpscr);event=Event::None;
+                for(auto it=modules.rbegin();it!=modules.rend();++it){
+                    if(it->dynamic[12]){log(it->name+": DT_INIT");guest_call_at(it->base+it->dynamic[12],{});}
+                }
+                event=Event::None;
+            }
+            if(event==Event::Finalizers){
+                for(auto& module:modules){
+                    if(module.dynamic[13]){log(module.name+": DT_FINI");guest_call_at(module.base+module.dynamic[13],{});}
+                }
+                event=Event::None;
             }
         }
     }
@@ -843,7 +850,15 @@ public:
         if(host.system_event_backend)host.system_event_backend(event_create,event_writable);
         if(host.thread_backend)host.thread_backend(foreign_thread_entry);
         if(host.movie_backend)movie_init_backend();
-        u32 start=lookup("_ZN2nn4init5StartEjjPFvvES2_");if(!start)throw std::runtime_error("SDK has no supported ARM32 Start ABI");log("Entering original ARM32 nn::init::Start");call(start,{main_handle,0,CallbackA,CallbackB});log("ARM32 Start returned r0="+hex(regs()[0]));}
+        // Newer SDKs take a fifth argument: rtld's finalizer callback, passed on the stack.
+        const u32 start_with_finalizers=lookup("_ZN2nn4init5StartEjjPFvvES2_S2_");
+        const u32 start=start_with_finalizers ? start_with_finalizers : lookup("_ZN2nn4init5StartEjjPFvvES2_");
+        if(!start)throw std::runtime_error("SDK has no supported ARM32 Start ABI");
+        log("Entering original ARM32 nn::init::Start");
+        const std::array<u32,1> stack_args{CallbackC};
+        call(start,{main_handle,0,CallbackA,CallbackB},start_with_finalizers ? std::span<const u32>(stack_args) : std::span<const u32>{});
+        log("ARM32 Start returned r0="+hex(regs()[0]));
+    }
     std::optional<u32> MemoryReadCode(u32 a)override{
         code_reads++;try{for(auto& m:modules)if(a>=m.base && u64(a)+4<=u64(m.base)+m.text){module_code_reads++;return read<u32>(a);}
             if(a>=NvnCallBase && u64(a)+4<=u64(NvnCallBase)+65536)return read<u32>(a);
@@ -1446,12 +1461,14 @@ public:
     void CallSVC(u32 svc)override{
         auto& t=thread();auto& event=t.event;auto& pending_service=t.pending_service;auto& pending_nvn=t.pending_nvn;
         auto& r=regs();u32 pc=r[15] - (this->cpsr()&0x20 ? 2 : 4);
-        if(svc>=0xffff00 && svc<=0xffff04 && pc==ReturnPC+(svc-0xffff00)*16){
+        if(svc>=0xffff00 && svc<=0xffff05 && pc==ReturnPC+(svc-0xffff00)*16){
             if(svc==0xffff00){event=Event::Return;halt();}
             else if(svc==0xffff01){rtld_initialized=true;log("rtld initialization callback");}
             else if(svc==0xffff02){event=Event::Initializers;halt();}
             else if(svc==0xffff03){event=Event::AudioLoop;halt();}
-            else{event=Event::MovieLoop;halt();}return;
+            else if(svc==0xffff04){event=Event::MovieLoop;halt();}
+            else{event=Event::Finalizers;halt();}
+            return;
         }
         if(svc>=0xfe0000 && svc<0xfe2000){
             size_t i=svc-0xfe0000;auto* entry=nvn_entries[i].load(std::memory_order_acquire);
