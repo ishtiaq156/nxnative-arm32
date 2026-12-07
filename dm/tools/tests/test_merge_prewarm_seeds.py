@@ -336,6 +336,9 @@ class ImportSeeds(unittest.TestCase):
         self.assertFalse(legacy.exists())
         self.assertTrue(self.manifest.is_file())
         self.assertIn(f'C\t{COMPUTE}', self.read_manifest())
+        subject, body = self.git('show', '-s', '--format=%s%n%b', 'HEAD').split('\n', 1)
+        self.assertEqual(subject, 'tools/prewarm: import inbox seed lists')
+        self.assertIn(f' ({TITLE})\nImport 1 rows (1 C) from inbox recordings of 1.0.0.', body)
         self.assertEqual(set(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines()),
                          {p.relative_to(self.repo).as_posix() for p in (self.manifest, legacy)})
         self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=bare), self.git('rev-parse', 'HEAD'))

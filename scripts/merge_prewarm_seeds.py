@@ -528,12 +528,11 @@ def push(plan: ImportPlan, base: str, prune: bool = False) -> None:
     for update in plan.updates:
         if update.path.read_bytes() != update.content or (update.remove is not None and update.remove.exists()):
             raise ValueError(f'{update.path.relative_to(REPO)}: changed after the import')
-    if len(plan.updates) == 1:
+    if prune and len(plan.updates) == 1:
         update = plan.updates[0]
-        verb, infinitive = ('prunes', 'prune') if prune else ('adds', 'add')
-        subject = f'game: {update.name} {verb} prewarm seeds'
+        subject = f'game: {update.name} prunes prewarm seeds'
         if len(subject) > 72:
-            subject = f'game/{update.path.parent.name}: {infinitive} prewarm seeds'
+            subject = f'game/{update.path.parent.name}: prune prewarm seeds'
         message = update.message
     else:
         subject = 'tools/prewarm: prune prewarm seed lists' if prune else 'tools/prewarm: import inbox seed lists'
