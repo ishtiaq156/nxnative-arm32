@@ -472,6 +472,31 @@ bx lr''')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('returned r0=0x6', r.stderr)
 
+    def test_transfer_memory_accepts_writable_module_pages(self):
+        self.fixture("""movw r4, #0x1000
+movt r4, #0x800
+mov r0, #42
+str r0, [r4]
+mov r1, r4
+mov r2, #0x1000
+mov r3, #0
+svc #0x15
+cmp r0, #0
+bxne lr
+mov r5, r1
+mov r1, #0
+svc #1
+cmp r0, #0
+bxne lr
+mov r0, r5
+svc #0x16
+cmp r0, #0
+ldreq r0, [r4]
+bx lr""", extended=True)
+        r = self.boot()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
     def test_transfer_overlap_is_rejected(self):
         self.fixture(self.transfer_program('mov r1, r4\nsvc #0x15\nbx lr', 3))
         r = self.boot()

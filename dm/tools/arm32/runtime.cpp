@@ -491,6 +491,13 @@ public:
         size_t limit=r->base==HeapBase?heap_size:r->size;
         return u64(address)-r->base+length<=limit?r:nullptr;
     }
+    bool is_application_pages(u32 base,u32 size){
+        const auto* backing=region(base,size);
+        return backing && (backing->base==HeapBase ||
+            std::any_of(modules.begin(),modules.end(),[&](const Module& m){
+                return m.memory==backing && base>=u64(m.base)+m.data_start;
+            }));
+    }
     void transfer_access(u32 address,size_t length,bool writing){
         for(auto& [destination,a]:stack_aliases)if(u64(address)<u64(a.source)+a.size && u64(address)+length>a.source)throw std::runtime_error("mapped-memory source permission denied at "+hex(address));
         for(auto& [handle,t]:transfers)if(u64(address)<u64(t.base)+t.size && u64(address)+length>t.base)
@@ -1582,12 +1589,7 @@ public:
                 if((destination|source)&4095){r[0]=0xcc01;return;}
                 if(!size || size&4095){r[0]=0xca01;return;}
                 if(destination<StackBase || u64(destination)+size>ReturnPC){r[0]=0xd401;return;}
-                const auto* backing=region(source,size);
-                const bool application_pages=backing && (backing->base==HeapBase ||
-                    std::any_of(modules.begin(),modules.end(),[&](const Module& m){
-                        return m.memory==backing && source>=u64(m.base)+m.data_start;
-                    }));
-                if(!application_pages){r[0]=0xd401;return;}
+                if(!is_application_pages(source,size)){r[0]=0xd401;return;}
                 for(auto& [base,region]:regions)if(u64(destination)<u64(base)+region->size && u64(destination)+size>base){r[0]=0xd401;return;}
                 for(auto& [h,t]:transfers)if(u64(source)<u64(t.base)+t.size && u64(source)+size>t.base){r[0]=0xd401;return;}
                 uint8_t* memory;
@@ -1605,7 +1607,7 @@ public:
                 if(base&4095){r[0]=0xcc01;return;}
                 if(!size || (size&4095)){r[0]=0xca01;return;}
                 if(perm!=0 && perm!=1 && perm!=3){r[0]=0xd801;return;}
-                if(base<HeapBase || u64(base)+size>u64(HeapBase)+heap_size){r[0]=0xd401;return;}
+                if(!is_application_pages(base,size)){r[0]=0xd401;return;}
                 for(auto& [h,t]:transfers)if(u64(base)<u64(t.base)+t.size && u64(base)+size>t.base){r[0]=0xd401;return;}
                 u32 handle=0x2001;while(transfers.count(handle))handle++;
                 if(handle>=0x10000){r[0]=0xce01;return;}
@@ -1633,7 +1635,7 @@ public:
                     if(end<=address)lo=std::max(lo,end);else if(base>address)hi=std::min(hi,u64(base));
                 }
                 for(auto& [h,t]:transfers){u64 end=u64(t.base)+t.size;
-                    if(address>=t.base && address<end){lo=t.base;hi=end;state=5;permission=t.permission;attribute=1;break;}
+                    if(address>=t.base && address<end){lo=t.base;hi=end;permission=t.permission;attribute=1;break;}
                     if(end<=address)lo=std::max(lo,end);else if(t.base>address)hi=std::min(hi,u64(t.base));
                 }
                 for(auto& [destination,a]:stack_aliases){u64 end=u64(a.source)+a.size;
@@ -1693,7 +1695,7 @@ public:
             case 0x01: { // SetHeapSize(out*, size): r1=size, result r0 and heap base r1.
                 u32 size=r[1];if(size>HeapCapacity){r[0]=0xd001;return;}if(size&0x1fffff)throw std::runtime_error("invalid ARM32 heap alignment");
                 if(!regions.count(HeapBase))map(HeapBase,HeapCapacity,3,"application heap");
-                for(auto& [h,t]:transfers)if(u64(t.base)+t.size>u64(HeapBase)+size){r[0]=0xd401;return;}
+                for(auto& [h,t]:transfers)if(t.base>=HeapBase && u64(t.base)+t.size>u64(HeapBase)+size){r[0]=0xd401;return;}
                 for(auto& [destination,a]:stack_aliases)if(a.source>=HeapBase && u64(a.source)+a.size>u64(HeapBase)+size){r[0]=0xd401;return;}
                 // Decommitting reclaimed pages also guarantees zero-filled regrowth.
                 if(size<heap_size){auto& region=*regions.at(HeapBase);if(mmap(region.data+size,heap_size-size,PROT_READ|PROT_WRITE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==MAP_FAILED)throw std::runtime_error("heap decommit failed");}
