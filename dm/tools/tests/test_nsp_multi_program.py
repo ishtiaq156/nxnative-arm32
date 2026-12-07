@@ -197,7 +197,7 @@ class EndToEndBuildOrder(unittest.TestCase):
         fam = {'base': self.nsps / 'base.nsp', 'base_version': 0, 'updates': [], 'dlc': []}
         profile_root = self.nsps / f'{APP:016X}_build' / 'profile'
 
-        def fake_survey(nsp_dir, app, fam_, keys, repo, py, env):
+        def fake_survey(nsp_dir, app, fam_, keys, repo, py, env, **kw):
             return {'F': {}, 'name': f'ACA {app & 0xFFF}', 'display': '1.0.0', 'version': 'v0'}
 
         def fake_write_profile(pdir, app, facts, program_of=None):
@@ -217,7 +217,7 @@ class EndToEndBuildOrder(unittest.TestCase):
             events.append(('discover', f'{app:016X}'))
             return {6: {'tid': APP + 6, 'in_base': True, 'in_update': False}}
 
-        def fake_mac_host(py, repo, work, env, logs, g):
+        def fake_mac_host(py, repo, work, env, logs, g, **kw):
             events.append(('mac_host', g.id, g.get('programs', ''), env.get('DM_GAMES_DIR', '')))
             host = work / 'tools/dmhost'
             host.parent.mkdir(parents=True, exist_ok=True)

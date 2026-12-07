@@ -1,5 +1,6 @@
 # Pikmin 3 Deluxe 1.2.0, Nintendo SDK 8.2.0, Mac ARM32 host.
 name	Pikmin 3 Deluxe
+app_category	public.app-category.games
 title_id	0100F4C009322000
 program_id	0100F4C009322000
 modules	main sdk subsdk0

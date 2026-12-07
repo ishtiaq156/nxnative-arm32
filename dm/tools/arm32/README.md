@@ -9,6 +9,17 @@ Run the commands from the repository root. The example builds New Super Mario Br
 - The base and update NSPs and the keys from your own console. Use absolute paths outside the source checkout.
 - The bundled shader tools and matching Xcode Metal compiler. Run `python3 dm/gfx/tools/tool_lock.py --check-tools` to check the active toolchain.
 
+## Build from the GUI or terminal
+
+Prepare the pinned dependencies once in `~/Library/Application Support/nxnative/arm32-deps`, or set `DM_ARM32_DEPS` to their directory when starting the build. In the macOS GUI, choose the NSP folder, keys, and **Mac app** as for an AArch64 game. From the terminal, use the same builder:
+
+```sh
+python3 scripts/build_ipa_from_nsp.py "/absolute/path/to/NSP folder" \
+  -k "/absolute/path/to/prod.keys" --platform mac-app --package v131072
+```
+
+The builder selects the architecture from the chosen program and update. It uses the normal registered, derived, or provisional profile workflow and the same progress output consumed by the GUI. Use `--program N` to build the ARM32 program of a collection as a separate app. `--provisional --survey-only` produces a survey without compiling the game. A provisional app may need further runtime bring-up.
+
 ## Prepare pinned dependencies
 
 Set the following paths to your local files and build directory:
@@ -18,7 +29,7 @@ export WORK="/absolute/path/to/arm32-work"
 BASE="/absolute/path/to/base.nsp"
 UPDATE="/absolute/path/to/update.nsp"
 KEYS="/absolute/path/to/prod.keys"
-DEPS="$WORK/deps"
+DEPS="${DM_ARM32_DEPS:-$HOME/Library/Application Support/nxnative/arm32-deps}"
 PIPELINE="$WORK/pipeline"
 mkdir -p "$DEPS" "$WORK/tmp"
 
@@ -36,7 +47,9 @@ tar -xf "$DEPS/boost_1_84_0.tar.bz2" -C "$DEPS" boost_1_84_0/boost
 
 The ARM32 scripts apply the reviewed Dynarmic changes automatically. The revisions and archive checksum are recorded in [dependencies.json](dependencies.json).
 
-## Extract and translate the game
+## Compile and package by hand
+
+These commands are for working on an individual ARM32 stage outside the shared builder.
 
 ```sh
 python3 scripts/build_arm32.py --base "$BASE" --update "$UPDATE" --keys "$KEYS" \

@@ -586,16 +586,30 @@ class Main(Base):
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), self.assertRaisesRegex(nsp.BuildError, 'which holds'):
             nsp.main(nsp.parse_args([str(self.dump), '--title-id', '0100000000010000']))
 
-    def surveyed(self, d):   # the real survey on a dump with no profile: this NPDM is a 32-bit program's, which stops it right after the code modules and the manifest
+    def surveyed(self, d):
+        from dm.tools.tests.test_nso import make_nso
+        text = bytearray(128)
+        struct.pack_into('<I4si', text, 4, 8, b'MOD0', 16)
+        # An ELF32 dynamic table with only the null symbol.
+        struct.pack_into('<10I', text, 24, 4, 80, 5, 96, 6, 100, 11, 16, 0, 0)
+        struct.pack_into('<II', text, 80, 1, 1)
+        (next(d.rglob('exefs')) / 'main').write_bytes(make_nso(segs=(bytes(text), b'ro', b'data'), compress=(0, 0, 0)))
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
              mock.patch.object(nsp, 'check_capstone'), mock.patch.object(nsp, 'say'), \
-             mock.patch.object(nsp, 'find_nx_extract', side_effect=AssertionError('built nx_extract')), mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')), \
-             self.assertRaisesRegex(nsp.BuildError, rf'{d.name} \(0400000000000000\) is a 32-bit'):
-            nsp.main(nsp.parse_args([str(d)]))
-        self.assertTrue((d / '0400000000000000_survey/extract/ExeFS/main').is_file())
+             mock.patch.object(nsp, 'find_nx_extract', side_effect=AssertionError('built nx_extract')), mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')):
+            nsp.main(nsp.parse_args([str(d), '--survey-only']))
+        survey = d / '0400000000000000_survey'
+        self.assertTrue((survey / 'extract/ExeFS/main').is_file())
+        self.assertIn(f'# Survey: {d.name} (0400000000000000)', (survey / 'survey.md').read_text())
+        self.assertIn('- architecture: AArch32', (survey / 'survey.md').read_text())
 
     def test_no_profile_surveyed(self):   # it used to stop: the survey read NSPs only. The folder names the game, as a dump has no control data
         d = self.dump.parent / 'unknown'; version(d / 'base', tid=0x0400000000000000); self.surveyed(d)
+        main = d / '0400000000000000_survey/extract/ExeFS/main'
+        with mock.patch.dict(os.environ, {'DM_GAME': f'{TID:016X}'}), \
+             mock.patch.object(sys, 'path', [str(REPO / 'dm/gfx/tools'), *sys.path]):
+            split = importlib.import_module('shader_split')
+            self.assertEqual(split.main_imports(main), set())
 
     def test_update_alone_surveyed(self):
         d = self.dump.parent / 'update'; version(d / f'updates/{VER}', tid=0x0400000000000000); self.surveyed(d)
@@ -681,7 +695,7 @@ class Survey(Base):
         facts = {'mods': {'main': {'kind': 'main', 'bid': '00' * 16, 'sizes': (0, 0, 0), 'bss': 0, 'imports': {'nvnBootstrapLoader'}, 'exports': set()}},
                  'romfs': {'n': 1, 'bytes': 4, 'tops': collections.Counter(), 'topb': collections.Counter(),
                            'mags': collections.Counter(), 'magb': collections.Counter(), 'exts': collections.Counter()},
-                 'program': app, 'sysres': 0, 'sdkver': set(), 'comps': set(), 'unity': set(), 'markers': {}, 'glsl_src': 0, 'glslc': 0}
+                 'arm32': False, 'program': app, 'sysres': 0, 'sdkver': set(), 'comps': set(), 'unity': set(), 'markers': {}, 'glsl_src': 0, 'glslc': 0}
         with mock.patch.object(nsp, 'package_size', side_effect=counting_pkg_size), \
              mock.patch.object(nsp, 'check_aarch64'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'PROG', mock.Mock()), \
              mock.patch.object(nsp.pg, 'facts_of', return_value=facts), mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}), \

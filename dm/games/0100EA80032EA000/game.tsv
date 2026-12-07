@@ -1,5 +1,6 @@
 # New Super Mario Bros. U Deluxe 1.0.2, Nintendo SDK 4.4, Mac ARM32 host.
 name	New Super Mario Bros. U Deluxe
+app_category	public.app-category.games
 title_id	0100EA80032EA000
 program_id	0100EA80032EA000
 modules	main sdk
@@ -14,3 +15,4 @@ mem_used	0x2000000
 sys_resource	0
 build	v131072	1.0.2	main=aee6dccc06d9c05b42061e2019123a61	sdk=f0d9307b48e4e8f147a40e44a9cbc555
 shader_versions	v131072
+arm32_env	DM_ARM32_DIRECT_MEMORY=1 DM_ARM32_TARGETED_SCHEDULER=1 DM_ARM32_CORE_SEMAPHORE=1 DM_ARM32_CORE_EXECUTOR=1 DM_ARM32_CACHED_CPU_MAPS=1

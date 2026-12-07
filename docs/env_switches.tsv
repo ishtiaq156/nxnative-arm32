@@ -14,6 +14,11 @@ DM_ARM32	switch	Select the ARM32 execution bridge in an ARM32-enabled Mac host.
 DM_ARM32_CACHED_CPU_MAPS	diagnostic	Cache validated ARM32 CPU buffer mappings.
 DM_ARM32_CORE_EXECUTOR	diagnostic	Use the cooperative ARM32 software core executor.
 DM_ARM32_CORE_SEMAPHORE	diagnostic	Use the semaphore-based ARM32 virtual core handoff.
+DM_ARM32_DEPS	path	Directory holding the pinned Dynarmic, fmt and Boost sources for ARM32 Mac builds.
+DM_ARM32_DIRECT_MEMORY	diagnostic	Use checked direct-memory trampolines for ARM32 guest memory.
+DM_ARM32_INLINE_LIFECYCLE	diagnostic	Use the ARM32 command-buffer lifecycle fast path.
+DM_ARM32_INLINE_RECORD	diagnostic	Use the ARM32 inline command recording path.
+DM_ARM32_OBJECT_MUTEX	diagnostic	Use the recursive unfair-lock implementation of the ARM32 object registry.
 DM_ARM32_TARGETED_SCHEDULER	diagnostic	Wake the selected ARM32 virtual core waiter on handoff.
 DM_ARM32_VALIDATE_ONLY	test	Validate and relocate ARM32 offline blocks before exiting without running the guest.
 DM_AUDIO	switch	`1` plays audio through Core Audio, `0` uses the silent sink; real output is the default on iOS, the silent sink on the Mac (the Mac launcher sets `1`)

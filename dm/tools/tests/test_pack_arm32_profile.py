@@ -1,4 +1,5 @@
 """Registered ARM32 build matching and runtime defaults, without game data."""
+import importlib
 from pathlib import Path
 import sys
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'scripts'))
-import pack_arm32_app as pack
+pack = importlib.import_module('pack_arm32_app')
 
 
 def args(**overrides):
@@ -62,7 +63,7 @@ class RegisteredRuntime(unittest.TestCase):
                     'DM_ARM32_CACHED_CPU_MAPS'):
             self.assertEqual(actual[key], '0')
 
-    def test_legacy_defaults_preserved(self):
+    def test_registered_mario_defaults_match_the_tested_mac_build(self):
         path = REPO / 'dm/games/0100EA80032EA000'
         build = pack.game.Game(path).builds()['v131072']
         profile = pack.matching_profile(path, build['display'],
@@ -70,8 +71,8 @@ class RegisteredRuntime(unittest.TestCase):
         self.assertIsNotNone(profile)
         self.assertEqual(env(profile), {
             'DM_ARM32': '1', 'DM_ARM32_DIRECT_MEMORY': '1',
-            'DM_ARM32_TARGETED_SCHEDULER': '0', 'DM_ARM32_CORE_SEMAPHORE': '0',
-            'DM_ARM32_CORE_EXECUTOR': '0', 'DM_ARM32_CACHED_CPU_MAPS': '0',
+            'DM_ARM32_TARGETED_SCHEDULER': '1', 'DM_ARM32_CORE_SEMAPHORE': '1',
+            'DM_ARM32_CORE_EXECUTOR': '1', 'DM_ARM32_CACHED_CPU_MAPS': '1',
         })
         self.assertEqual(env(profile, args(core_handoff='semaphore', core_executor=True,
                                            cached_cpu_maps=True)),

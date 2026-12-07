@@ -928,10 +928,9 @@ def survey_nup(n, k, base, out):
     return len(rows)
 
 
-def check_aarch64(exefs, what, hint=''):   # main.npdm's 64-bit instruction flag (pg.aarch64): a clear one means A32 code and 32-bit dynamic tables, which the survey and the rewriter cannot read (LNPANDY/NX2Apple#116)
+def check_aarch64(exefs, what, hint=''):
     if pg.aarch64(Path(exefs) / 'main.npdm'): return
-    raise Arm32Error(f'{what} is a 32-bit ARM program (main.npdm: the 64-bit instruction flag is clear): '
-                     f'Apple silicon cannot run 32-bit ARM code, and this repository runs a game\'s own AArch64 code, so it cannot be ported{hint}')
+    raise Arm32Error(f'{what} is a 32-bit ARM program; ARM32 builds require a standalone Mac app (--platform mac-app){hint}')
 
 
 def check_versions_aarch64(dirs, logs, g, name):   # every extracted version of a game that has a profile; names the version and the registered ones that can be packed instead
@@ -943,7 +942,7 @@ def check_versions_aarch64(dirs, logs, g, name):   # every extracted version of 
                       f'; game profile {g.id} registers {", ".join(other)}: pack {"that version" if len(other) == 1 else "one of those versions"} (-p / PACKAGE) with its update in the folder' if other else '')
 
 
-def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
+def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, version=None, combined_child=False):
     nup, dump, existing = fam.get('nup'), fam.get('dump'), fam.get('extracted')
     work = (nsp_dir.parent if existing else (home or nsp_dir)) / f'{app:016X}_survey'; logs, ex = work / 'logs', work / 'extract'
     say(f'no game profile for {app:016X}: surveying first')
@@ -951,7 +950,10 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
     PROG.plan(3)   # the manifest, the code modules (reading them, then the rewrite-site census), the imports
     if not files: nx = find_nx_extract(repo, env)
     ups = sorted(fam['updates'], key=lambda u: u[0] or 0)
-    upd = ups[-1][1] if ups else None
+    have = nsp_versions(fam)
+    version = version or max(have, key=vnum)
+    if version not in have: raise BuildError(f'no input package for {version}; available versions: {", ".join(sorted(have, key=vnum))}')
+    upd = have[version]
     tmp = work / 'extract.partial'; rmtree(tmp)
     def listed():   # files in the manifest so far
         try: return {'done': (tmp / 'romfs_manifest.tsv').read_bytes().count(b'\n'), 'unit': 'files'}
@@ -973,9 +975,11 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
             m = re.search(r'display version ([^\r\n]+)', (logs / 'extract.log').read_text(errors='replace'))
             dv = m.group(1).strip() if m else ''
     title = nacp.name(ex / 'control.nacp') or (nsp_dir.name if dump else '')
-    check_aarch64(ex / 'ExeFS', f'{title or "?"} ({app:016X})')
+    if combined_child:
+        check_aarch64(ex / 'ExeFS', f'{title or "?"} ({app:016X})', '; select the program with --program for a separate app')
     F = pg.facts_of(ex / 'ExeFS', ex / 'romfs_manifest.tsv'); mods, rom = F['mods'], F['romfs']   # dm/games/profile_guess.py: what the code modules and the RomFS show
-    R = [f'# Survey: {title or "?"} ({app:016X})', '', f'- display version: {dv or "?"}']
+    arm32 = F['arm32']
+    R = [f'# Survey: {title or "?"} ({app:016X})', '', f'- display version: {dv or "?"}', f'- architecture: {"AArch32" if arm32 else "AArch64"}']
     if fam['base'] is not None:
         name, b = package_size(fam, fam['base'])
         R.append(f'- base: `{name}` ({b / 2**30:.2f} GB)')
@@ -1008,7 +1012,8 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
 
     # Rewrite-site census and SDK surface
     R += ['', '## Rewrite-site census (insn_census.py)', '', '```']
-    census = [ex / 'ExeFS' / n for n in mods if n != 'rtld']   # rtld is replaced by the host
+    census = [] if arm32 else [ex / 'ExeFS' / n for n in mods if n != 'rtld']   # rtld is replaced by the host
+    if arm32: R.append('AArch32 uses the offline translator instead of the AArch64 rewrite-site census.')
     for i, m in enumerate(census):
         PROG.set(step=f'rewrite sites in {m.name}', done=i, total=len(census), unit='modules')
         run([py, repo / 'dm/tools/insn_census.py', m], logs / f'census_{m.name}.log', env=env)
@@ -1023,12 +1028,12 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
     G = pg.guess(F)   # the provisional profile's keys (write_profile writes the same)
     keep = G['modules'][0].split()   # how the build will get the shaders (decided again from the extraction at build time; the survey has only a RomFS manifest, so Unreal paks are guessed from main's markers)
     nros = {p.name: p for p in sorted((ex / 'romfs_nro').rglob('*.nro')) if not p.name.startswith('._') and p.is_file()}   # skip AppleDouble sidecars and .nro folders (The Binding of Isaac: Afterbirth+). The manifest pass writes the NROs (their imports decide the API and the modules: Portal 2's main is SDL with EGL, its Source engine NROs draw with NVN)
-    nro_add = pg.nro_modules(ex / 'ExeFS', nros, keep) if nros else {}
+    nro_add = pg.nro_modules(ex / 'ExeFS', nros, keep) if nros and not arm32 else {}
     S = pg.shader_sources(mods['main']['imports'], F['glsl_src'], [m for m in sorted({*keep, *nro_add}, key=pg.load_order) if 'glslcCompile' in mods[m]['exports']],
                           rom['mags']['SPIR-V'] + rom['mags']['RenderDragon material'],
                           rom['exts'].get('.pak', 0) if 'Unreal' in F.get('main_markers', set()) else 0, rom['mags']['Trinity pack'], gl_names=F.get('gl_names', 0),
                           gl_src=F.get('gl_src', 0), gl_files=sum(rom['exts'].get(e, 0) for e in pg.GL_FILES), oodle_pkz=rom['mags']['PlatinumGames PKZ'],   # the manifest has no name tables: every PKZ counts
-                          nro_imports=frozenset(pg.romfs_nro_imports(ex / 'romfs_nro')), gl_fixed_calls=F.get('gl_fixed_calls', False), vk_named=F.get('named_vulkan', False))
+                          nro_imports=frozenset(pg.romfs_nro_imports(ex / 'romfs_nro', arm32=arm32)), gl_fixed_calls=F.get('gl_fixed_calls', False), vk_named=F.get('named_vulkan', False))
     vulkan, gl = S['graphics'][0] == 'vulkan', S['graphics'][0] == 'gl'
     notes = []
     if not vulkan and not gl and 'nvnBootstrapLoader' not in mods['main']['imports']: notes.append('main imports neither nvnBootstrapLoader nor Vulkan functions nor OpenGL through EGL: the host implements only NVN, Vulkan and OpenGL')
@@ -1070,8 +1075,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None):
     (work / 'survey.md').write_text('\n'.join(R) + '\n')
     for n in notes: say(n)
     say(f'survey report: {work / "survey.md"}')
-    upv = ups[-1][0] if ups else None
-    return {'F': F, 'name': title, 'display': dv or '?', 'version': f'v{fam.get("base_version", 0)}' if upd is None else f'v{upv}'}   # the names nsp_versions gives
+    return {'F': F, 'name': title, 'display': dv or '?', 'version': version}
 
 
 # ---- Provisional profile (a game with no profile in dm/games) ----
@@ -1267,7 +1271,7 @@ def write_profile(pdir, app, f, program_of=None):
          '# ---- App ----', *prog_of, f'name{T}{name}', f'ipa{T}{ipa_name(name, app)}', f'app_category{T}public.app-category.games', *key('pad_layout'), *key('op_mode'), '',
          '# ---- Versions ----', T.join(['build', f['version'], f['display']] + [f'{m}={F["mods"][m]["bid"]}' for m in mods]), f'package{T}{f["version"]}', f'shader_versions{T}{f["version"]}', '',
          '# ---- Files ----', *key('modules'), f'romfs_marker{T}{R["biggest"][1]}', f'zip_store{T}{":".join(store + [".metallib"])}', '',
-         '# ---- Memory ----', *key('mem_reserve'), *key('mem_alias'), *key('mem_stack'), *key('app_pool'), *key('sys_resource'), '',
+         '# ---- Memory ----', *key('mem_reserve'), *key('mem_alias'), *key('mem_stack'), *key('app_pool'), *key('mem_used'), *key('sys_resource'), '',
          '# ---- Shader split ----', *key('shader_groups', " ".join(groups) or "/=romfs"), f'shader_note{T}{name} shaders']
     (pdir / 'game.tsv').write_text('\n'.join(L) + '\n', encoding='utf-8')
     for n, text in EMPTY_TABLES.items(): (pdir / n).write_text(text)
@@ -2033,7 +2037,13 @@ def extract_aoc(nx, keys, repo, work, app, fam, logs):
 def build_mismatch(d, name, g):   # the modules of an extraction whose build ID is not the one the profile's build row of that version registers ([] = the registered build)
     want = g.builds().get(name)
     if want is None: return [f'{name} has no build row']
-    return [f'{m} {build_id(d / "ExeFS" / m)} (registered {bid})' for m, bid in want.items() if m != 'display' and build_id(d / 'ExeFS' / m) != bid]
+    bad = []
+    for m, bid in want.items():
+        if m == 'display': continue
+        module = d / 'ExeFS' / m
+        actual = build_id(module) if module.is_file() else 'missing'
+        if actual != bid: bad.append(f'{m} {actual} (registered {bid})')
+    return bad
 
 
 def patch_files(repo, exe_dir, mods, game_id=None):
@@ -2561,7 +2571,7 @@ JIT_SECS = 90   # the longest JIT boot capture: Super Mario 64 asks for its 14.2
 
 def uses_jit(exefs):   # main imports nn::jit (Super Mario 64 of Super Mario 3D All-Stars: its N64 code through the game's JIT plugin, dm/host/hle_jit.c)
     if not (exefs / 'main').is_file(): return False
-    return any(n.startswith('_ZN2nn3jit20CreateJitEnvironment') and not defined for n, defined, _ in pg.nso_syms.dynsyms(pg.nso(exefs / 'main')[0]))
+    return any(n.startswith('_ZN2nn3jit20CreateJitEnvironment') for n in pg.nso_syms.imports(exefs))
 
 
 def jit_stamp(patched, g):   # what captures depend on: the size of every rewritten module (the image's layout) and the profile's request keys
@@ -3697,12 +3707,31 @@ def prepare_acnh_ios_variant(work, package, game, patched, speedfix, env):
     return out
 
 
-def mac_host(py, repo, work, env, logs, g):
+def mac_host(py, repo, work, env, logs, g, *, arm32_modules=None, arm32_deps=None):
     """The stage "Mac host" of a Mac-only build or a Mac app (PLATFORM 'mac', 'mac-app'): the Mac host for the profile (build_mac_host, into <id>_build/tools/dmhost, where the run-time captures
     build it too; DM_GAMES_DIR / DM_GAMES_FIRST in env pick a provisional or derived profile) and the button-icon font the host gives a game for the Nintendo extension shared font
     and the shared-font stand-ins (make_shared_fonts.py: one per type, into <id>_build/font, made again when the tools or the source font changed). Returns (host, font folder)"""
     PROG.stage('Mac host', step='building')
-    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    if arm32_modules is None:
+        host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    else:
+        from pack_arm32_app import build_runtime
+        PROG.set(step='ARM32 execution bridge')
+        try:
+            runtime = build_runtime(arm32_deps, work / 'arm32', lambda cmd, log: run(cmd, logs / log, env=env), min(int(env['J']), 6))
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            raise BuildError(f'ARM32 execution bridge: {e}') from e
+        PROG.set(step='linking ARM32 host')
+        host_dir = repo / 'dm/host'
+        run(['/usr/bin/make', '-s', f'GAME={g.id}', f'PYTHON={py}', f'ARM32_LIB_DIR={runtime}', 'arm32_host'],
+            logs / 'mac_host_build.log', env=env, cwd=host_dir)
+        host = work / 'tools/dmhost-arm32'
+        host.parent.mkdir(parents=True, exist_ok=True)
+        part = host.with_suffix('.partial')
+        shutil.copy2(host_dir / f'gen/{g.id}/dmhost-arm32', part)
+        os.replace(part, host)
+        PROG.set(step='validating ARM32 modules')
+        run([host, arm32_modules], logs / 'validate_arm32.log', env=dict(env, DM_ARM32='1', DM_ARM32_VALIDATE_ONLY='1'))
     PROG.set(step='shared fonts')
     font, kf = work / 'font', work / 'font.key'
     src = Path(os.environ.get('STD_FONT') or '/System/Library/Fonts/Supplemental/Arial Unicode.ttf')
@@ -3901,7 +3930,7 @@ def mac_shader_library(repo, msl, gfx):
     return msl / {'vulkan': 'vk', 'gl': 'gl'}[gfx]
 
 
-def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None):
+def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None, *, arm32=False):
     """The last stage of PLATFORM 'mac-app': pack the Mac app (dm/mac/pack_app.py) from what a Mac-only build made: the Mac host and font (mac_host), the packed version's RomFS and rewritten
     modules, the Mac shader libraries (msl: <shader>/cache, whose b-<chain> goes in, or a Vulkan or GL game's <shader>, whose vk / gl goes in), the DLC, the profile's tables (with the shader pairs
     the pipeline prebuild reads), the pipeline archive made offline for this Mac (mac_pso; gpus: --gpu / PSO_GPUS; prebake: --prewarm-host), the launcher settings and an environment file.
@@ -3918,6 +3947,7 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     cmd = [py, repo / 'dm/mac/pack_app.py', out, '--host', host, '--patched', patched, '--romfs', romfs or rfs.source(game), '--msl', lib, '--tables', g.table('shader_map.tsv').parent,
            '--font', font, '--title-id', f'{app:016X}', '--name', name, '--bundle-id', bundle_id, '--lang', lang, '--sign', sign or '-',
            '--key', work / 'app' / f'{Path(out).name}.key']   # the reuse record in the build folder, not beside the app: the apps' folder holds only apps
+    if arm32: cmd += ['--arm32']
     split_pairs = work / 'shader/pso_pairs.tsv'   # the split's copy of pso_pairs.tsv, for a profile without the table (as mac_run's DM_PSO_PAIRS)
     for opt, v in (('--version', version), ('--category', g.get('app_category')), ('--marker', g.get('romfs_marker')), ('--aoc', aoc), ('--icon', icon),
                    ('--pso', pso), ('--pso-pairs', split_pairs if gfx == 'nvn' and not g.table('pso_pairs.tsv').is_file() and split_pairs.is_file() else None),
@@ -4128,8 +4158,15 @@ def profile_derivation_reason(g, pkg_ver, have, alias=None, app=None):
     return False
 
 
-def report_profile_status(g, reg, pkg_ver, derived, provisional, artifact='IPA', patched=None):
+def report_profile_status(g, reg, pkg_ver, derived, provisional, artifact='IPA', patched=None, *, arm32_registered=None):
     """Keep build-specific warnings visible for the IPA, the Xcode project and a Mac-only build"""
+    if arm32_registered is not None:
+        if provisional:
+            say(f'this {artifact} uses a provisional ARM32 profile and may not boot: {g.dir}; see dm/tools/arm32/README.md')
+        elif derived:
+            runtime = 'registered runtime defaults' if arm32_registered else 'default ARM32 runtime settings'
+            say(f'this {artifact} uses a derived profile for {pkg_ver} with {runtime} ({derived})')
+        return
     disp = g.builds()[pkg_ver]['display'] if derived else ''
     if derived:   # unknown builds do not inherit fixed addresses; opt-in function matches are reported by the rewriter
         known = {(m, b) for row in reg.builds().values() for m, b in row.items() if m != 'display'}
@@ -4160,6 +4197,26 @@ def provisional_version(have, builds, requested, profile_root):
                          "to survey this update, or explicitly select an available registered version with --package. "
                          "Refusing to silently pack an older version")
     return version
+
+
+def translate_arm32(py, repo, exefs, work, deps, patched, env, logs):
+    from pack_arm32_app import inputs
+    PROG.stage('rewrite', step='ARM32 translation')
+    def module_line(line):
+        if line.startswith('Compiling '): PROG.set(step=line)
+        elif 'compiled blocks;' in line: say(line)
+    run([py, repo / 'scripts/build_arm32.py', '--exefs', exefs, '--work-dir', work,
+         '--deps-dir', deps, '--jobs', min(int(env['J']), 6)], logs / 'translate_arm32.log', env=env, on_line=module_line)
+    PROG.set(step='checking compiled modules')
+    try:
+        # Replace the directory as a unit so stale modules from another version cannot be packed.
+        tmp = patched.with_suffix('.partial')
+        rmtree(tmp)
+        report = inputs(work, tmp, exefs=exefs)
+        swap_in(tmp, patched)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise BuildError(f'ARM32 module staging: {e}') from e
+    PROG.end(f'{len(report["modules"])} modules, {sum(m["blocks"] for m in report["modules"].values()):,} compiled blocks')
 
 
 def reconcile_provisional_marker(g, rom):
@@ -4330,7 +4387,12 @@ def _main(args, cleanup):
         if (pdir / f'{app:016X}' / 'game.tsv').exists() and not (args.survey_only or SURVEY_ONLY):
             say(f'no game profile for {app:016X}: reusing the provisional profile from the last run (delete it to survey again)')
         else:
-            facts = survey(nsp_dir, app, fam, keys, repo, py, env, **({'home': root} if root else {}))
+            survey_options = {}
+            if root: survey_options['home'] = root
+            if args.package or PACKAGE: survey_options['version'] = args.package or PACKAGE
+            if getattr(args, 'in_programs', None) is not None and not (args.survey_only or SURVEY_ONLY):
+                survey_options['combined_child'] = True
+            facts = survey(nsp_dir, app, fam, keys, repo, py, env, **survey_options)
             if args.survey_only or SURVEY_ONLY: return
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
@@ -4339,7 +4401,6 @@ def _main(args, cleanup):
         if force and gamemod.by_title(app, own):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'; shadowed = True
         g, provisional = gamemod.load(f'{app:016X}'), True
-        say('[RED] provisional game profile: values guessed from the survey, the game may not boot; bring it up per docs/agents after packing')
     say(f'game profile: {g.id}{" (provisional: " + str(g.dir) + ")" if provisional else ""}')
     if speedfix is not None:
         from prepare_acnh_60 import GAME as ACNH
@@ -4413,8 +4474,36 @@ def _main(args, cleanup):
                      extract(nx, keys, ex, ver, b, u, logs, app, repo))
         if not nup and not dump and not existing: extract_html(nx, keys, dirs[ver], b, u, logs, app, repo)
     check_formats(dirs)
-    check_versions_aarch64(dirs, logs, g, nacp.name(dirs[versions[0]] / 'control.nacp') or f'{app:016X}')   # before build_mismatch, derive_profile and build_sources read the modules
+    arm32 = not pg.aarch64(dirs[pkg_ver] / 'ExeFS/main.npdm')
+    if provisional:
+        prefix = '' if arm32 else '[RED] '
+        say(f'{prefix}provisional game profile: values guessed from the survey, the game may not boot; bring it up per docs/agents after packing')
+    arm32_deps = None
+    if arm32:
+        if not mac_pack or getattr(args, 'in_programs', None) is not None:
+            check_aarch64(dirs[pkg_ver] / 'ExeFS', f'{app:016X} {pkg_ver}', '; select the program with --program for a separate app')
+        if uses_jit(dirs[pkg_ver] / 'ExeFS'):
+            raise BuildError('this ARM32 program imports a JIT plugin that the ARM32 builder does not yet support')
+        say(f'architecture: AArch32 ({pkg_ver}), using the ARM32 translator')
+        arm32_deps = Path(env.get('DM_ARM32_DEPS') or '~/Library/Application Support/nxnative/arm32-deps').expanduser().resolve()
+        if not arm32_deps.is_dir():
+            raise BuildError(f'ARM32 dependencies are missing at {arm32_deps}; see dm/tools/arm32/README.md or set DM_ARM32_DEPS')
+        if any(pg.aarch64(dirs[v] / 'ExeFS/main.npdm') for v in versions):
+            derived = 'the selected ARM32 version and the profile shader inputs use different architectures'
+            say(f'{derived}: packing {pkg_ver} with its own shader tables')
+            versions, dirs = [pkg_ver], {pkg_ver: dirs[pkg_ver]}
+    else:
+        check_versions_aarch64(dirs, logs, g, nacp.name(dirs[versions[0]] / 'control.nacp') or f'{app:016X}')
     bad = [] if derived else [f'{v}: {x}' for v in versions for x in build_mismatch(dirs[v], v, g)]   # every module's build ID must be the one the profile registers for its version
+    arm32_registered = None
+    if arm32 and not provisional and not alias:
+        exefs = dirs[pkg_ver] / 'ExeFS'
+        actual = {module.name: build_id(module) for module in pg.nso_files(exefs)}
+        display = nacp.display_version(dirs[pkg_ver] / 'control.nacp')
+        if {'display': display, **actual} == builds.get(pkg_ver):
+            arm32_registered = g
+        elif not derived and not bad:
+            bad = [f'{pkg_ver}: the ARM32 display version or module list differs from the registered build']
     if bad and provisional: raise BuildError(f'not the builds provisional game profile {g.id} registers: {"; ".join(bad)}')
     if bad:   # files of other builds under a registered version's tag: packed like any other version
         derived = f'not the builds game profile {g.id} registers: {"; ".join(bad)}'
@@ -4448,6 +4537,8 @@ def _main(args, cleanup):
     glcap = gfx == 'gl' and not src.get('gl_fixed', (False,))[0] and (src['gl_capture'][0] or bool(gl_want))
     nvn_gl = gfx == 'nvn' and bool(gl_want)   # NVN presents, with run-time GLSL for a second renderer in the same program
     uedec = gfx == 'nvn' and src['ue_decode'][0]   # Unreal Engine shaders, Oodle-compressed in the paks' shader code archives, decoded in the Mac host (decode_ue_shaders)
+    if arm32 and (glslc or vkcap or glcap or nvn_gl or uedec or src['oodle_packs'][0] or src['ue_legacy'][0]):
+        raise BuildError('this ARM32 build needs a runtime shader capture or decoder that the ARM32 builder does not yet support')
     if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): vk_shaders.py translates the shaders instead of the NVN shader chain')
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
     if seen_shaders and gfx not in ('nvn', 'none'): raise BuildError(f'--seen-shaders is for NVN games: this one is {gfx}, whose shaders build whole in minutes')
@@ -4463,7 +4554,7 @@ def _main(args, cleanup):
     if not app_name and not (mac and not mac_pack):
         if existing: raise BuildError(f'no game name in {base / "control.nacp"} or the game profile: give --app-name')
         raise BuildError(f'no game name in the base extraction ({base / "control.nacp"}; an older extraction did not save it: delete extract/ and run again, or give --app-name)')
-    bundle_id = args.bundle_id or BUNDLE_ID or saved_signing.get('PRODUCT_BUNDLE_IDENTIFIER') or f'org.nxnative.{app:016x}'
+    bundle_id = args.bundle_id or BUNDLE_ID or saved_signing.get('PRODUCT_BUNDLE_IDENTIFIER') or f'org.nxnative.{"arm32." if arm32 else ""}{app:016x}'
     team_id = args.team_id or TEAM_ID or env.get('DM_TEAM_ID') or saved_signing.get('DEVELOPMENT_TEAM') or '0000000000'
     if prepare_xcode:
         try: xcode_projects.check_bundle_id(workspace, project, bundle_id)
@@ -4485,19 +4576,22 @@ def _main(args, cleanup):
     say(f'game language: {lang} ({dict(nacp.LANGUAGES)[lang]})' + (f', the game has no {want_lang}' if lang != want_lang else '')
         + (f'; the game\'s languages: {" ".join(have)}' if have else '; the control data lists no languages (not checked)') + (' (DM_LANG=<code> in the run command changes it)' if mac else ' (DM_LANG=<code> in the app\'s Documents/env.txt changes it)'))
 
-    patched = work / f'patched_{pkg_ver}'
-    g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional)
+    patched = work / f'patched_{pkg_ver}{"-arm32" if arm32 else ""}'
+    if arm32:
+        translate_arm32(py, repo, game / 'ExeFS', work / 'arm32' / pkg_ver, arm32_deps, patched, env, logs)
+    else:
+        g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional)
     chain_header(py, repo, env, logs)   # before any host is built
-    if provisional or derived:   # (provisional) the heap check runs before any host boot (NRO capture, region check, shaders); both checks only change keys the host is built with, not the rewrite
+    if (provisional or derived) and not arm32:   # (provisional) the heap check runs before any host boot (NRO capture, region check, shaders); both checks only change keys the host is built with, not the rewrite
         provisional_prep(py, repo, env, logs, g)
         if provisional and heapck and pg.heap_check_needed(game / 'ExeFS'):
             if apple_silicon(): PROG.add(1); g = heap_check(repo, game, patched, work, env, logs, g)
             else: say('no heap check: it boots the game in the Mac host, which needs a Mac with Apple silicon; the profile keeps its guessed heap keys')
     nro_dir = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
-    g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional)
+    if not arm32: g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional)
     ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
-    if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
+    if not arm32 and (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
         PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
@@ -4515,13 +4609,13 @@ def _main(args, cleanup):
         try:
             ios = build_gl_shaders(py, repo, roots, sh, env, logs, g, mac=mac, provisional=prov, fixed=fixed, dlc_roms=dlc_roms)
         except BuildError:
-            if cap or fixed or not apple_silicon(): raise
+            if arm32 or cap or fixed or not apple_silicon(): raise
             say('offline GLSL files did not translate standalone: capturing run-time GL shaders on the Mac')
             PROG.add(1)
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl')
             ios = build_gl_shaders(py, repo, roots + [cap], sh, env, logs, g, mac=mac, provisional=prov, fixed=fixed, dlc_roms=dlc_roms)
         else:
-            if not cap and not fixed and apple_silicon() and gl_table_only_main(ios / 'gl/gl_shaders.tsv'):
+            if not arm32 and not cap and not fixed and apple_silicon() and gl_table_only_main(ios / 'gl/gl_shaders.tsv'):
                 say('only embedded main shaders translated offline (no RomFS GLSL translated standalone): capturing run-time GL shaders on the Mac')
                 PROG.add(1)
                 cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl')
@@ -4537,6 +4631,8 @@ def _main(args, cleanup):
                 if dlc_src[k][0]:
                     say(f'DLC: {dlc_src[k][1]}')
                     needs_oodle = True
+        if arm32 and needs_oodle:
+            raise BuildError('this ARM32 build needs a runtime shader decoder that the ARM32 builder does not yet support')
         oodle = (lambda: {'DM_OODLE_HOST': str(build_mac_host(repo, work / 'tools/dmhost', env, logs, g)), 'DM_OODLE_MODULES': str(patched)}) if needs_oodle else None
         own = bool(provisional or derived)   # the shader tables come from this build's split (the profile's are checked otherwise)
         write_tables = own
@@ -4571,13 +4667,25 @@ def _main(args, cleanup):
             cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl', msl=mac_out, aoc=aoc)
             build_gl_shaders(py, repo, [cap], sh, env, logs, g, mac=mac, mac_out=mac_out)
     motion = MOTION if args.motion is None else args.motion
-    jit = uses_jit(game / 'ExeFS')
+    jit = not arm32 and uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
+    if arm32:
+        from pack_arm32_app import runtime_env
+        try:
+            defaults = runtime_env(arm32_registered).decode()
+            overrides = Path(env_file).expanduser().read_text(errors='replace').rstrip('\n') + '\n' if env_file else ''
+        except (ValueError, OSError) as e:
+            raise BuildError(str(e)) from e
+        # The launcher uses the first assignment. Keep the override file's order and force the host architecture.
+        selector = 'DM_ARM32=1\n'
+        arm32_env_file = work / 'arm32-env.txt'
+        atomic_text(arm32_env_file, selector + overrides + defaults.removeprefix(selector))
+        env_file = str(arm32_env_file)
     romfs = packed_romfs(repo, game, app)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
-    if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
+    if provisional and not arm32 and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
         b, u = picks[pkg_ver]
         discovered = discover_sibling_programs(fam, app, b, u, nx, keys, logs / f'programs_list_{pkg_ver}.log', env)
         if discovered:
@@ -4585,18 +4693,19 @@ def _main(args, cleanup):
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
-        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
+        programs = {} if arm32 else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
-        host, font = mac_host(py, repo, work, env, logs, g)
+        host, font = mac_host(py, repo, work, env, logs, g, arm32_modules=patched if arm32 else None, arm32_deps=arm32_deps)
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
-                gpu_opt, programs, control, PREBAKE if args.prebake is None else args.prebake, runtime_python=runtime_python, romfs=romfs)
+                gpu_opt, programs, control, PREBAKE if args.prebake is None else args.prebake, runtime_python=runtime_python, romfs=romfs, arm32=arm32)
         rmtree(work / 'tmp')
         say(f'done: {out_ipa} ({tree_size(out_ipa)[1] / 2**30:.1f} GB); '
             f'open it from Finder. Its save is in ~/Library/Application Support/nxnative/{app:016X}/, its log in ~/Library/Logs/nxnative/{app:016X}.log')
         if seen_shaders: say('a partial shader library: where a shader is missing, the log says so in red and the draw goes without it. Run this script again with --seen-shaders to add what the log names, or without it for the whole map')
-        report_profile_status(g, reg, pkg_ver, derived, provisional, 'Mac app', patched)
+        report_profile_status(g, reg, pkg_ver, derived, provisional, 'Mac app', patched,
+                              arm32_registered=(arm32_registered is not None) if arm32 else None)
         return
     if mac:   # a Mac-only build ends with the Mac host and the command that runs the game
         nvn_runtime = (py, repo / 'dm/gfx/tools/dmsh_live.py') if use_nvn_runtime and gfx == 'nvn' else None

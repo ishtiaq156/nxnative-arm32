@@ -141,7 +141,7 @@ def main():
     report['limits'] = ['Relocatable blocks only: use pack_arm32_app.py to package the ARM32 runtime and compatible shaders.',
                         'Static roots and their direct control-flow closure; indirect targets and different CPU modes can require later translation.',
                         'Unavailable coprocessors produce architectural undefined-instruction faults, not successful no-ops.',
-                        'The normal AArch64 builder guard is retained. No shader rebuild, save access, or game execution.']
+                        'No shader rebuild, save access, or game execution in this stage.']
     (work / 'compilation.json').write_text(json.dumps(report, indent=2))
     print(f'Compile-stage report: {work / "compilation.json"}', flush=True)
 

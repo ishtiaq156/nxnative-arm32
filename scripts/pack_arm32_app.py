@@ -20,7 +20,6 @@ import nso
 import nacp
 import game
 import shader_lib
-import build_ipa_from_nsp as pipeline
 from prepare import digest, validate_object, write_changed
 
 
@@ -36,7 +35,8 @@ def runtime_dependencies(deps):
     dependencies(deps, runtime=True)
 
 
-def inputs(compile_work, stage):
+def inputs(compile_work, stage, exefs=None):
+    exefs = exefs if exefs is not None else compile_work/'extract/ExeFS'
     report = json.loads((compile_work/'compilation.json').read_text())
     if report['dependency_patch'] not in {digest(SOURCE/'dynarmic-arm32.patch'), digest(SOURCE/'dynarmic-combined-runtime.patch')}:
         raise ValueError('offline cache was produced with an unrecognized generator patch')
@@ -48,7 +48,7 @@ def inputs(compile_work, stage):
     for name, meta in report['modules'].items():
         if not re.fullmatch('[a-z0-9_]+', name):
             raise ValueError('invalid module name')
-        src = compile_work/'extract/ExeFS'/name
+        src = exefs/name
         if digest(src) != meta['source_sha256']:
             raise ValueError(f'cached source module changed: {name}')
         module = nso.read(src)
@@ -61,10 +61,13 @@ def inputs(compile_work, stage):
             target = stage/p.name
             if target.exists() and digest(target) == digest(p):
                 continue
-            subprocess.run(['/bin/cp', '-c', str(p), str(target)], check=True)
+            partial = target.with_suffix(target.suffix + '.partial')
+            partial.unlink(missing_ok=True)
+            subprocess.run(['/bin/cp', '-c', str(p), str(partial)], check=True)
+            partial.replace(target)
         rows.append(f'{name}\t{meta["guest_base"]}\t{module.text_end}\t{module.segments[2][0]}\t{module.bss}\t{image_hash}\t{meta["sha256"]}\t{meta["blocks"]}\n')
     write_changed(stage/'modules.tsv', ''.join(rows).encode())
-    shutil.copy2(compile_work/'extract/ExeFS/main.npdm', stage/'main.npdm')
+    shutil.copy2(exefs/'main.npdm', stage/'main.npdm')
     provenance = {'offline_compiler': report['compiler'], 'generator_patch': report['dependency_patch'],
                   'runtime_patch': digest(SOURCE/'dynarmic-combined-runtime.patch'), 'modules': report['modules'],
                   'architecture': 'arm32'}
@@ -72,7 +75,7 @@ def inputs(compile_work, stage):
     return report
 
 
-def runtime_env(registered, args):
+def runtime_env(registered, args=None):
     """Only an exact registered build may supply tested runtime defaults."""
     env = dict(DM_ARM32='1', DM_ARM32_DIRECT_MEMORY='1',
                DM_ARM32_TARGETED_SCHEDULER='0', DM_ARM32_CORE_SEMAPHORE='0',
@@ -93,13 +96,14 @@ def runtime_env(registered, args):
                 raise ValueError(f'invalid or duplicate ARM32 profile runtime setting: {token}')
             seen.add(key)
             env[key] = value
-    for key, value in (('DM_ARM32_DIRECT_MEMORY', args.direct_memory),
+    if args is not None:
+        for key, value in (('DM_ARM32_DIRECT_MEMORY', args.direct_memory),
                        ('DM_ARM32_CORE_EXECUTOR', args.core_executor),
                        ('DM_ARM32_CACHED_CPU_MAPS', args.cached_cpu_maps)):
-        if value is not None:
-            env[key] = str(int(value))
-    if args.core_handoff is not None:
-        env['DM_ARM32_TARGETED_SCHEDULER'] = env['DM_ARM32_CORE_SEMAPHORE'] = str(int(args.core_handoff == 'semaphore'))
+            if value is not None:
+                env[key] = str(int(value))
+        if args.core_handoff is not None:
+            env['DM_ARM32_TARGETED_SCHEDULER'] = env['DM_ARM32_CORE_SEMAPHORE'] = str(int(args.core_handoff == 'semaphore'))
     return ''.join(f'{key}={value}\n' for key, value in env.items()).encode()
 
 
@@ -111,7 +115,18 @@ def matching_profile(registered, display_version, version_modules):
     return None
 
 
+def build_runtime(deps, work, run_step, jobs):
+    runtime_dependencies(deps)
+    runtime_build = work/'runtime-build'
+    run_step(['cmake', '-S', SOURCE, '-B', runtime_build, '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_OSX_DEPLOYMENT_TARGET=26.6',
+              '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DDYNARMIC_SOURCE_DIR='+str(deps/'dynarmic'),
+              '-DFMT_SOURCE_DIR='+str(deps/'fmt'), '-DBOOST_ROOT='+str(deps/'boost_1_84_0'), '-DBoost_NO_SYSTEM_PATHS=ON'], 'runtime-configure.log')
+    run_step(['cmake', '--build', runtime_build, '--target', 'nx_arm32_runtime', '-j', str(jobs)], 'runtime-build.log')
+    return runtime_build
+
+
 def main():
+    from build_ipa_from_nsp import EMPTY_TABLES
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--compile-work', type=Path, required=True)
     ap.add_argument('--deps-dir', type=Path, required=True)
@@ -181,7 +196,7 @@ build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, id
     env_file = work/'arm32-env.txt'
     write_changed(env_file, env_bytes)
     print(f'Using {profile_source} ARM32 profile: {profile}', flush=True)
-    for table, content in pipeline.EMPTY_TABLES.items():
+    for table, content in EMPTY_TABLES.items():
         if not (profile/table).exists(): (profile/table).write_text(content)
     if a.prepare_profile:
         print(f'Shader profile prepared: {profile}', flush=True)
@@ -189,13 +204,8 @@ build\tlocal\t{display_version}\t{chr(9).join(f'{module}={ident}' for module, id
     print('Validating and reusing compiled ARM32 modules', flush=True)
     stage = work/'module-stage'
     inputs(cached, stage)
-    runtime_dependencies(deps)
-    runtime_build = work/'runtime-build'
-    run(['cmake', '-S', SOURCE, '-B', runtime_build, '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_OSX_DEPLOYMENT_TARGET=26.6',
-         '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', '-DDYNARMIC_SOURCE_DIR='+str(deps/'dynarmic'),
-         '-DFMT_SOURCE_DIR='+str(deps/'fmt'), '-DBOOST_ROOT='+str(deps/'boost_1_84_0'), '-DBoost_NO_SYSTEM_PATHS=ON'], work/'runtime-configure.log')
     print('Building ARM32 execution bridge; offline code cache preserved', flush=True)
-    run(['cmake', '--build', runtime_build, '--target', 'nx_arm32_runtime', '-j', '6'], work/'runtime-build.log')
+    runtime_build = build_runtime(deps, work, lambda cmd, log: run(cmd, work/log), 6)
     env = dict(os.environ, DM_GAMES_DIR=str(profile.parent), DM_GAMES_FIRST='1')
     env['PATH'] = str(Path(sys.executable).parent)+os.pathsep+env.get('PATH', '')
     g = game.Game(profile)

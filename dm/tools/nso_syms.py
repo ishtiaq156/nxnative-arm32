@@ -8,20 +8,24 @@ def load(path):   # the module's image without bss (its dynamic tables lie in ro
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import nso
     return bytes(nso.read(path).image)
 
-def dynsyms(img):
+def dynsyms(img, *, arm32=False):
     mod0 = struct.unpack_from('<I', img, 4)[0]
     assert img[mod0:mod0 + 4] == b'MOD0', 'no MOD0'
     dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
     tags = {}
+    dynamic = struct.Struct('<II' if arm32 else '<qQ')
     for i in range(4096):
-        t, v = struct.unpack_from('<qQ', img, dyn + i * 16)
+        t, v = dynamic.unpack_from(img, dyn + i * dynamic.size)
         if t == 0: break
         tags.setdefault(t, v)
     symtab, strtab = tags[6], tags[5]
-    n = struct.unpack_from('<I', img, tags[4] + 4)[0] if 4 in tags else (strtab - symtab) // 24
+    symbol = struct.Struct('<IIIBBH' if arm32 else '<IBBHQQ')
+    n = struct.unpack_from('<I', img, tags[4] + 4)[0] if 4 in tags else (strtab - symtab) // symbol.size
     out = []
     for i in range(1, n):
-        name, info, other, shndx, value, size = struct.unpack_from('<IBBHQQ', img, symtab + i * 24)
+        row = symbol.unpack_from(img, symtab + i * symbol.size)
+        name = row[0]
+        info, shndx = (row[3], row[5]) if arm32 else (row[1], row[3])
         s = img[strtab + name:img.index(b'\0', strtab + name)].decode('latin1')
         if s: out.append((s, shndx != 0, info >> 4))
     return out
@@ -76,8 +80,18 @@ def defined(img):   # {name: (offset, size)} of the module's defined dynamic sym
         return out
     except (KeyError, ValueError, IndexError, struct.error): return {}
 
-def imports(exefs, mod='main'): return {s for s, defined, _ in dynsyms(load(os.path.join(exefs, mod))) if not defined}
-def exports(exefs, mod='sdk'): return {s for s, defined, bind in dynsyms(load(os.path.join(exefs, mod))) if defined and bind in (1, 2)}
+def exefs_symbols(exefs, mod):
+    import npdm
+    meta = os.path.join(exefs, 'main.npdm')
+    arm32 = False
+    if os.path.isfile(meta):
+        with open(meta, 'rb') as f:
+            arm32 = not npdm.aarch64(f.read())
+    return dynsyms(load(os.path.join(exefs, mod)), arm32=arm32)
+
+
+def imports(exefs, mod='main'): return {s for s, defined, _ in exefs_symbols(exefs, mod) if not defined}
+def exports(exefs, mod='sdk'): return {s for s, defined, bind in exefs_symbols(exefs, mod) if defined and bind in (1, 2)}
 def sdk_exports(exefs):   # exports of sdk and every subsdk<N> module: some games (such as 30XX) ship Nintendo's SDK in subsdk0 with no sdk module
     mods = sorted((m for m in os.listdir(exefs) if m == 'sdk' or re.fullmatch(r'subsdk\d+', m)),
                   key=lambda m: (0 if m == 'sdk' else 1, 0 if m == 'sdk' else int(m[6:])))
