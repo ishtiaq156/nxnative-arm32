@@ -12,8 +12,9 @@ app_category	public.app-category.games
 
 # ---- Programs ----
 # One game of four programs, as on the cartridge: this launcher starts the others with oe::ExecuteProgram. Each has its own profile folder; the host is built over all of them (game.py header_multi)
-# and the NSP script packs them as one IPA, Mac app or Mac run command. Program 3, Super Mario Galaxy, is 32-bit ARM, which Apple silicon cannot run: it has no profile
+# and the NSP script packs them as one application. Galaxy runs through the ARM32 runtime in the Mac app.
 programs	1=010049900F546001 2=010049900F546002
+mac_app_programs	3=010049900F546003
 
 # ---- Versions ----
 build	v393216	1.1.4	main=7f54bcfb4062dcd911eebc66bd078324	subsdk0=5973fce715be3460c79cd0a2d7c80362	sdk=a847ad19684f06ea3628f1a0671c07c8

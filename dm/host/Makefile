@@ -93,7 +93,7 @@ host_msl: $(MSL_H)
 game_profile: $(GAME_H)
 # Regenerated on every make (FORCE): the same GAME can come from another profile folder (DM_GAMES_FIRST), whose game.tsv may be older than the header; game.py writes it only when it changes
 $(GAME_H): $(GAME_DIR)/game.tsv ../games/game.py FORCE
-	@"$(PYTHON)" ../games/game.py header $(GAME) $@
+	@"$(PYTHON)" ../games/game.py header $(GAME) $@ $(if $(strip $(ARM32_LIB_DIR)),--mac-app)
 .PHONY: FORCE
 FORCE:
 # The host: one object per source in gen/<id>/obj (dm.h includes the profile header, so every game has its own), compiled on every core, then linked into gen/<id>/dmhost with

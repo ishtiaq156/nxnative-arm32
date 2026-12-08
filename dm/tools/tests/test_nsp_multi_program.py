@@ -178,6 +178,20 @@ class ProvisionalMultiProgram(unittest.TestCase):
         self.assertEqual(g0.get('programs'), f'6={APP + 6:016X}')
 
 
+class RegisteredMacAppPrograms(unittest.TestCase):
+    def test_all_stars_selects_galaxy_only_for_mac_app(self):
+        parent = gamemod.load('010049900F546000')
+        child = gamemod.load('010049900F546003')
+        self.assertEqual(child.get('program_of'), parent.id)
+        native = [(1, '010049900F546001'), (2, '010049900F546002')]
+        self.assertEqual(gamemod.header(parent).count('.program = 3,'), 0)
+        self.assertEqual(gamemod.header(parent, mac_app=True).count('.program = 3,'), 1)
+        for platform in ('ios', 'mac', 'mac-app'):
+            with self.subTest(platform=platform), mock.patch.object(nsp, 'main', return_value={}), mock.patch.object(nsp, 'say'):
+                selected = nsp.other_programs(types.SimpleNamespace(platform=platform), parent)
+                self.assertEqual(list(selected), [n for n, _ in native] + ([3] if platform == 'mac-app' else []))
+
+
 class EndToEndBuildOrder(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()

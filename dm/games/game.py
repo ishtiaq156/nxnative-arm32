@@ -114,6 +114,12 @@ class Game:
     def pairs(self, key):   # "a=b c=d" → [(a, b), (c, d)]
         return [tuple(w.split('=', 1)) for w in self.words(key)]
 
+    def programs(self, *, mac_app=False):
+        rows = self.pairs('programs') if self.get('programs', '') else []
+        if mac_app and self.get('mac_app_programs', ''):
+            rows += self.pairs('mac_app_programs')
+        return rows
+
 
 def extra_dirs():   # profile folders outside the repository (DM_GAMES_DIR), searched after dm/games
     return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(':') if p]
@@ -176,9 +182,10 @@ def upscaler_keys(g):
     return sorted(keys)
 
 
-def header(g):
-    """game_profile.h of a profile: one profile's constants, or with the key programs (a multi-program application packed as one game: Super Mario 3D All-Stars) a table of its programs' profiles"""
-    return header_multi([(0, g)] + [(int(n), load(i)) for n, i in g.pairs('programs')]) if g.get('programs', '') else header_one(g)
+def header(g, *, mac_app=False):
+    """Generate the host profile with the child programs supported by this build."""
+    children = g.programs(mac_app=mac_app)
+    return header_multi([(0, g)] + [(int(n), load(i)) for n, i in children]) if children else header_one(g)
 
 
 def header_multi(progs):
@@ -349,8 +356,8 @@ if __name__ == '__main__':
     a = sys.argv[1:]
     if a == ['list']:
         for g in all_games(): print(f'{g.id}\t{g.title_id:016X}\t{g.get("name", "")}')
-    elif len(a) == 3 and a[0] == 'header':
-        out, text = Path(a[2]), header(load(a[1])); out.parent.mkdir(parents=True, exist_ok=True)
+    elif a and a[0] == 'header' and (len(a) == 3 or len(a) == 4 and a[3] == '--mac-app'):
+        out, text = Path(a[2]), header(load(a[1]), mac_app=len(a) == 4); out.parent.mkdir(parents=True, exist_ok=True)
         if not (out.exists() and out.read_text() == text):   # written only when it changes: make runs this every time (the profile folder can change under the same GAME), and an unchanged header must not rebuild the host
             tmp = out.with_name(out.name + '.tmp'); tmp.write_text(text); tmp.replace(out)
     elif len(a) == 3 and a[0] == 'modules':   # the modules to load from a folder of rewritten modules: its main build's row, else all the profile's (main.c profile_modules)

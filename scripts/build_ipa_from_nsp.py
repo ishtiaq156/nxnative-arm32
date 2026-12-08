@@ -3849,8 +3849,9 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
     {program index: that}, empty for a game of one program"""
     global PROGRAM_INDEX
     if getattr(args, 'in_programs', None) is not None: return {}
-    if g.get('programs', ''):
-        targets, auto = [(int(n), None) for n, _ in g.pairs('programs')], False
+    children = g.programs(mac_app=(args.platform or PLATFORM) == 'mac-app')
+    if children:
+        targets, auto = [(int(n), None) for n, _ in children], False
     elif provisional and discovered:
         targets, auto = [(int(n), info) for n, info in sorted(discovered.items())], True
     else:

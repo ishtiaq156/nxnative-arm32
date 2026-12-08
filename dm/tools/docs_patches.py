@@ -136,6 +136,8 @@ SWITCH_BINDING = [
     ('launch_param', '', {'what': 'the launch parameter its launcher program passes', 'now': 'game', 'goal': 'game', 'purpose': 'runtime',
      'why': "what another program of the application hands over with oe::ExecuteProgram, for one run alone"}),
     ('programs', '', {'what': 'the other programs of a game of several programs', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': 'which programs a game has that this host can run: a fact of its files, the profiles that exist for them'}),
+    ('mac_app_programs', '', {'what': 'additional children of the Mac app', 'now': 'game', 'goal': 'game', 'purpose': 'runtime',
+     'why': 'programs that need the ARM32 runtime available in the Mac app'}),
     ('program_of', '', {'what': 'the first program of the game this one belongs to', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': 'as programs'}),
     ('jit_key_data', '', {'what': 'the bytes of a nn::jit request that make the request', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the layout of the game's own request struct, for the image an iPhone serves"}),
     ('jit_route', '', {'what': 'a route for the nn::jit capture', 'now': 'game', 'goal': 'game', 'purpose': 'runtime', 'why': "the game's own menus, for the image an iPhone serves"}),
@@ -252,9 +254,9 @@ def shader_rules():   # (file, line, comment) of translator rules keyed by a sha
 
 
 def switches(gs):   # [(key, value, [games])] of every profile key set away from its default in game.py
-    src = inspect.getsource(game.header) + '\n' + inspect.getsource(game.header_one)
+    src = '\n'.join(inspect.getsource(fn) for fn in (game.Game.programs, game.header_one))
     defaults = {}
-    for k, d in re.findall(r'g\.(?:get|words)\(\s*[\'"](\w+)[\'"]\s*,\s*[\'"]([^\'"]*)[\'"]\s*\)', src): defaults.setdefault(k, d)
+    for k, d in re.findall(r'(?:g|self)\.(?:get|words)\(\s*[\'"](\w+)[\'"]\s*,\s*[\'"]([^\'"]*)[\'"]\s*\)', src): defaults.setdefault(k, d)
     out = {}
     for g in gs:
         for k, d in defaults.items():
