@@ -1,0 +1,20 @@
+# Luigi’s Mansion 2 HD 1.0.0, Nintendo SDK 16.2.4, Mac ARM32 host.
+title_id	010048701995E000
+program_id	010048701995E000
+name	Luigi’s Mansion 2 HD
+ipa	LuigisMansion2Hd.ipa
+app_category	public.app-category.games
+build	v0	1.0.0	main=a71ec0b9ff4f54cb41a5de4cf7472d89	sdk=3ba78c255c852d696bbc18c221eb9b31	subsdk0=858b30ecef7cb7fb0336e40900df1f69	subsdk1=4377f17bc39385ddc4f8d4edad2eaaa5
+package	v0
+shader_versions	v0
+modules	main sdk subsdk0 subsdk1
+romfs_marker	art/Levels/MansionB/bundle.data
+zip_store	.bin:.bnk:.data:.mp4:.metallib
+mem_reserve	0x100000000
+mem_alias	0
+mem_stack	0x800000
+app_pool	0xc0000000
+mem_used	0x2000000
+sys_resource	0x0
+shader_groups	/art/=art /gameplayconfigfiles/=gameplayconfigfi /materials/=materials /ini/=ini
+shader_note	Luigi’s Mansion 2 HD shaders

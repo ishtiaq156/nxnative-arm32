@@ -298,7 +298,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** the provisional Mac packer observes NVN shader keys at boot, but the shader split finds no shaders in the RomFS.
 - **Cause:** the revision-1 `.dict` uses seven chunk descriptors per variant. Its resource table points to NVN programs in the uncompressed GPU chunk of the matching `.data`. The old reader treats the revision-1 index as an empty later-revision archive.
 - **Fix:** `nlg1_shaders` reads the shader records, bounds them to the GPU chunk and pairs each control section with the code length it declares. Stage pairs stay within the same material program.
-- **Found on:** Luigi’s Mansion 2 HD (Switch base 1.0.0). The offline split extracted 985 shaders and matched all 96 distinct keys observed during the headless ARM32 boot.
+- **Found on:** [Luigi’s Mansion 2 HD](../../dm/games/010048701995E000/README.md) (Switch base 1.0.0). The offline split extracted 985 shaders and matched all 96 distinct keys observed during the headless ARM32 boot.
 
 ### Next Level Games archives of revision 4
 

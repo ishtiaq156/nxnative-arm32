@@ -6,6 +6,7 @@ Build macOS apps from your own 32-bit ARM Nintendo Switch game dumps. This proje
 
 | Game | Version | Platform | Status |
 | --- | --- | --- | --- |
+| [Luigi’s Mansion 2 HD](dm/games/010048701995E000/README.md) | 1.0.0 | Apple silicon Mac | Gameplay tested with provisional profile |
 | [New Super Mario Bros. U Deluxe](dm/games/0100EA80032EA000/README.md) | 1.0.2 | Apple silicon Mac | Gameplay tested |
 | [Pikmin 3 Deluxe](dm/games/0100F4C009322000/README.md) | 1.2.0 | Apple silicon Mac | Gameplay tested (30 FPS target) |
 
