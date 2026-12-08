@@ -33,7 +33,7 @@ No rewriter patch: nothing here depends on a build.
 
 ## Galaxy's tile
 
-Pressing A on the Galaxy tile calls `oe::ExecuteProgram(3)`. The Mac app starts Galaxy through its ARM32 host and passes the launch parameters. Builds without Program 3 return to the collection menu. The launcher needs no patch. The all-program Mac app was playtested on update 1.1.3 (v327680).
+Pressing A on the Galaxy tile calls `oe::ExecuteProgram(3)`. The Mac app starts Galaxy through its ARM32 host and passes the launch parameters. Builds without Program 3 return to the collection menu. The launcher needs no patch. The all-program Mac app was playtested on updates 1.1.3 (v327680) and 1.1.4 (v393216).
 
 ## Found on this game
 

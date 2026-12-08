@@ -9,6 +9,7 @@ Build macOS apps from your own 32-bit ARM Nintendo Switch game dumps. This proje
 | [Luigi’s Mansion 2 HD](dm/games/010048701995E000/README.md) | 1.0.0 | Apple silicon Mac | Gameplay tested |
 | [New Super Mario Bros. U Deluxe](dm/games/0100EA80032EA000/README.md) | 1.0.2 | Apple silicon Mac | Gameplay tested |
 | [Pikmin 3 Deluxe](dm/games/0100F4C009322000/README.md) | 1.2.0 | Apple silicon Mac | Gameplay tested (30 FPS target) |
+| [Super Mario 3D All-Stars](dm/games/010049900F546000/README.md) | 1.1.4 | Apple silicon Mac | Gameplay tested with ARM32 Galaxy in the collection |
 
 New titles need validation of their CPU code, SDK calls, graphics, audio, input, and save behavior. macOS is the supported target for ARM32. Local co-op and LAN play have yet to be validated for the listed games.
 
