@@ -975,6 +975,23 @@ pop {r4, r5, r6, pc}''')
         self.assertIn('returned r0=0x77', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_both_save_commit_spellings_use_the_host_transaction(self):
+        def mount(image):
+            image[0x850:0x859] = b'SaveData\0'
+        for symbol in ('_ZN2nn2fs6CommitEPKc', '_ZN2nn2fs14CommitSaveDataEPKc'):
+            with self.subTest(symbol=symbol):
+                r = self.callback_fixture(symbol, """push {r4, lr}
+movw r0, #0x850
+movt r0, #0x800
+movw r4, #0x820
+movt r4, #0x800
+ldr ip, [r4]
+blx ip
+pop {r4, pc}""", mutate=mount)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('returned r0=0x62', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_report_save_converts_self_and_full_uid(self):
         r = self.callback_fixture('_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE', '''push {r4, lr}
 movw r0, #0x850

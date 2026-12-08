@@ -326,6 +326,7 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE",true,ServiceAdapter::AppUid},
     {"_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE",true,ServiceAdapter::MountAppUid},
     {"_ZN2nn2fs7UnmountEPKc",false,ServiceAdapter::String1},
+    {"_ZN2nn2fs6CommitEPKc",true,ServiceAdapter::String1},
     {"_ZN2nn2fs14CommitSaveDataEPKc",true,ServiceAdapter::String1,"_ZN2nn2fs6CommitEPKc"}
 };
 class Runtime;

@@ -160,6 +160,7 @@ static uint32_t file_write(uint64_t h,int64_t offset,const void* data,size_t siz
     fprintf(stderr,"authored file write passed\n");return 0;
 }
 static uint32_t file_resize(uint64_t h,int64_t size){if(h!=native_file || size!=0x200000007ll)throw std::runtime_error("file resize ABI mismatch");fprintf(stderr,"authored file resize passed\n");return 0;}
+static uint32_t fs_commit(const char* mount){if(strcmp(mount,"SaveData"))throw std::runtime_error("save commit mount mismatch");return 0x62;}
 static uint32_t file_flush(uint64_t h){if(h!=native_file)throw std::runtime_error("file flush handle mismatch");fprintf(stderr,"authored file flush passed\n");return 0x77;}
 static void view_defaults(void* data){memset(data,0,16);static_cast<uint32_t*>(data)[0]=0x12345678;}
 static void clear_depth(void* buffer,float depth,uint32_t mask,int stencil,int stencil_mask){
@@ -428,6 +429,7 @@ static void* resolve(const char* name){
     if(!strcmp(name,"_ZN2nn2fs10CreateFileEPKcl"))return reinterpret_cast<void*>(file_create);
     if(!strcmp(name,"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE"))return reinterpret_cast<void*>(file_write);
     if(!strcmp(name,"_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl"))return reinterpret_cast<void*>(file_resize);
+    if(!strcmp(name,"_ZN2nn2fs6CommitEPKc"))return reinterpret_cast<void*>(fs_commit);
     if(!strcmp(name,"_ZN2nn2fs9FlushFileENS0_10FileHandleE"))return reinterpret_cast<void*>(file_flush);
     if(!strcmp(name,"nvnBootstrapLoader"))return reinterpret_cast<void*>(nvn_bootstrap);
     if(!strcmp(name,"_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE"))return reinterpret_cast<void*>(result_service);
