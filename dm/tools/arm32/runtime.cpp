@@ -8,6 +8,8 @@
 #include "audio_command_layout.h"
 #include "../../host/movie_foreign.h"
 #include "../../gfx/nvn/nvn_protos.h"
+#include <vulkan/vulkan_core.h>
+#include <vulkan/vulkan_vi.h>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <algorithm>
@@ -27,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <deque>
 #include <memory>
 #include <set>
@@ -42,7 +45,9 @@ namespace {
 using u32=uint32_t; using u64=uint64_t;
 constexpr u32 HeapBase=0x30000000,HeapCapacity=0xc0000000,ThreadLocalBase=0xf0000000,StackBase=0xf8000000;
 constexpr u32 NvnCallBase=0xf2000000;
+constexpr u32 WebEventBase=NvnCallBase+65536;
 constexpr u32 ObjectTokenBase=0xf1000000;
+constexpr u32 ObjectTokenSpan=NvnCallBase-ObjectTokenBase;
 constexpr u32 ReturnPC=0xffe00000, CallbackA=ReturnPC+16, CallbackB=ReturnPC+32, CallbackC=ReturnPC+80;
 // Frequent graphics calls leave the core after only a few guest instructions.
 // A 100k-instruction rival slice between every such call starved the frame
@@ -60,7 +65,7 @@ std::string sha256(const std::string& path){
 }
 struct Region {
     u32 base; size_t size; unsigned permission; std::string name; uint8_t* data;bool owns;
-    Region(u32 b,size_t s,unsigned p,std::string n,uint8_t* backing=nullptr):base(b),size((s+4095)&~size_t(4095)),permission(p),name(std::move(n)),owns(!backing) {
+    Region(u32 b,size_t s,unsigned p,std::string n,uint8_t* backing=nullptr,bool round_size=true):base(b),size(round_size?(s+4095)&~size_t(4095):s),permission(p),name(std::move(n)),owns(!backing) {
         if(backing){data=backing;return;}
         data=(uint8_t*)mmap(nullptr,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
         if(data==MAP_FAILED)throw std::runtime_error("guest memory allocation failed");
@@ -73,12 +78,114 @@ struct Module {
     struct Symbol {std::string name;u32 value,size;unsigned char info,other;uint16_t section;};
     std::vector<Symbol> symbols; Region* memory;
 };
-enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserClose,UserId,String1,StringUid,HidStates,TouchState,TouchStates16,MotionStates,HidHandles,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,TimeSnapshot,TimeUserDiff,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,UidOut,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear};
+enum class ServiceAdapter{NoArgs,OutSize32,MountRom,SystemDataSize,SystemDataMount,Int1,Int2,Float2,Self,SelfInt,SelfUid,MiiGet,MiiDefault,MiiRandom,MiiIndex,U64Result0,Struct8Result0,Struct8Result1,BufferSize2,LaunchParameter,OeExecuteProgram,OutMemoryInfo,ViVsync,ViDisplay,ViLayer,ViWindow,ViScaling,ViCrop,ViReleaseDisplay,ViReleaseLayer,NvnBootstrap,FileOpen,FileSize,FileRead,FileReadExact,FileWrite,FileSetSize,FileFlush,FileCreate,FileClose,DirectoryOpen,DirectoryRead,DirectoryCount,DirectoryClose,EntryType,IdArray,Ref32,Out32,UserOpen,UserTryOpen,UserOpenUid,UserPop,UserClose,UserId,Nickname,String1,StringUid,HidStates,TouchState,TouchStates16,MotionStates,HidHandles,VibrationInfo,VibrationValue,VibrationBatch,AudioWorkSize,AudioOpen,AudioInit,AudioConfig,AudioDeviceVolume,AudioClose,AudioExecute,DebugPadState,KeyboardState,MouseStates,LanguageCompare,LanguageCompareReverse,HidBindStyle,HidControllerSupport,HidStateSingle,MotionStateSingle,Ref32Pair,TimePosixOut,TimeCalendar,TimeCalendarUtc,TimeSnapshot,TimeUserDiff,AudioDeviceEvent,AudioDeviceNames,AudioDeviceName,UidRef,UidOut,AppUid,MountAppUid,AudioOutOpen,AudioOutList,AudioOutOp,AudioOutAppend,AudioOutRelease,MovieDecoder,GlslcCompile,OpusWorkSize,OpusInit,OpusDecode,OpusObject,VkCreateInstance,VkEnumeratePhysicalDevices,VkPhysicalProperties,VkPhysicalMemory,VkQueueFamilyProperties,VkPhysicalFeatures,VkCreateDevice,VkGetDeviceQueue,VkDescriptorPoolCreate,VkCommandPoolCreate,VkCommandBuffersAllocate,VkFenceCreate,VkFenceDestroy,VkFenceReset,VkFenceWait,VkFenceStatus,VkRenderPassCreate,VkRenderPassDestroy,VkShaderModuleCreate,VkShaderModuleDestroy,VkSurfaceCreate,VkSurfaceSupport,VkSurfaceFormats,VkSurfaceCapabilities,VkSurfacePresentModes,VkSemaphoreCreate,VkSemaphoreDestroy,VkSwapchainCreate,VkSwapchainImages,VkSwapchainAcquire,VkSwapchainPresent,VkSwapchainDestroy,VkSamplerCreate,VkSamplerDestroy,VkDescriptorLayoutCreate,VkDescriptorLayoutDestroy,VkImageViewCreate,VkImageViewDestroy,VkFramebufferCreate,VkFramebufferDestroy,VkBufferCreate,VkBufferDestroy,VkBufferRequirements,VkMemoryAllocate,VkBufferBind,VkMemoryMap,VkMemoryUnmap,VkMemoryFree,VkPipelineLayoutCreate,VkPipelineLayoutDestroy,VkGraphicsPipelinesCreate,VkPipelineDestroy,VkDescriptorSetsAllocate,VkDescriptorSetsUpdate,VkQueryPoolCreate,VkQueryPoolResults,VkQueryPoolDestroy,VkImageCreate,VkImageDestroy,VkImageRequirements,VkImageRequirements2,VkBufferRequirements2,VkImageBind,VkImageBind2,VkBufferBind2,VkCommandBufferReset,VkCommandBufferBegin,VkCommandBufferEnd,VkCmdBindPipeline,VkCmdBindDescriptorSets,VkCmdBindVertexBuffers,VkCmdBindIndexBuffer,VkCmdDraw,VkCmdDrawIndexed,VkCmdDispatch,VkCmdSetViewport,VkCmdSetScissor,VkCmdWriteTimestamp,VkCmdResetQueryPool,VkCmdBeginQuery,VkCmdEndQuery,VkCmdCopyQueryPoolResults,VkCmdPushConstants,VkCmdPipelineBarrier,VkCmdCopyBuffer,VkCmdCopyBufferToImage,VkCmdCopyImageToBuffer,VkCmdCopyImage,VkCmdBlitImage,VkCmdBeginRenderPass,VkCmdNextSubpass,VkCmdEndRenderPass,VkImageSubresourceLayout,VkMappedRangesSync,VkQueueSubmit,VkQueueWaitIdle,VkDeviceWaitIdle,VkPipelineCacheCreate,VkPipelineCacheDestroy,VkPipelineCacheData,VkPipelineCacheMerge,MemoryCopy,MemoryMove,MemorySet,AeabiSet,MemoryClear,WebInitialize,WebStart,WebSend,WebReceive,WebWait};
 struct ServiceBinding {const char* name;bool returns_result;ServiceAdapter adapter=ServiceAdapter::NoArgs;const char* native_name=nullptr;};
 // Explicit ABI recipes call the same authored service implementations as the
 // native loader. Guest pointers and 32-bit output sizes are validated/adapted.
 constexpr ServiceBinding ServiceBindings[] = {
     {"glslcCompile",false,ServiceAdapter::GlslcCompile},
+    {"vkCreateInstance",true,ServiceAdapter::VkCreateInstance},
+    {"vkEnumeratePhysicalDevices",true,ServiceAdapter::VkEnumeratePhysicalDevices},
+    {"vkGetPhysicalDeviceProperties",false,ServiceAdapter::VkPhysicalProperties},
+    {"vkGetPhysicalDeviceMemoryProperties",false,ServiceAdapter::VkPhysicalMemory},
+    {"vkGetPhysicalDeviceQueueFamilyProperties",false,ServiceAdapter::VkQueueFamilyProperties},
+    {"vkGetPhysicalDeviceFeatures",false,ServiceAdapter::VkPhysicalFeatures},
+    {"vkCreateDevice",true,ServiceAdapter::VkCreateDevice},
+    {"vkGetDeviceQueue",false,ServiceAdapter::VkGetDeviceQueue},
+    {"vkCreateDescriptorPool",true,ServiceAdapter::VkDescriptorPoolCreate},
+    {"vkCreateCommandPool",true,ServiceAdapter::VkCommandPoolCreate},
+    {"vkAllocateCommandBuffers",true,ServiceAdapter::VkCommandBuffersAllocate},
+    {"vkCreateFence",true,ServiceAdapter::VkFenceCreate},
+    {"vkDestroyFence",false,ServiceAdapter::VkFenceDestroy},
+    {"vkResetFences",true,ServiceAdapter::VkFenceReset},
+    {"vkGetFenceStatus",true,ServiceAdapter::VkFenceStatus},
+    {"vkWaitForFences",true,ServiceAdapter::VkFenceWait},
+    {"vkCreateRenderPass",true,ServiceAdapter::VkRenderPassCreate},
+    {"vkDestroyRenderPass",false,ServiceAdapter::VkRenderPassDestroy},
+    {"vkCreateShaderModule",true,ServiceAdapter::VkShaderModuleCreate},
+    {"vkDestroyShaderModule",false,ServiceAdapter::VkShaderModuleDestroy},
+    {"vkCreateViSurfaceNN",true,ServiceAdapter::VkSurfaceCreate},
+    {"vkGetPhysicalDeviceSurfaceSupportKHR",true,ServiceAdapter::VkSurfaceSupport},
+    {"vkGetPhysicalDeviceSurfaceFormatsKHR",true,ServiceAdapter::VkSurfaceFormats},
+    {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR",true,ServiceAdapter::VkSurfaceCapabilities},
+    {"vkGetPhysicalDeviceSurfacePresentModesKHR",true,ServiceAdapter::VkSurfacePresentModes},
+    {"vkCreateSemaphore",true,ServiceAdapter::VkSemaphoreCreate},
+    {"vkDestroySemaphore",false,ServiceAdapter::VkSemaphoreDestroy},
+    {"vkCreateSwapchainKHR",true,ServiceAdapter::VkSwapchainCreate},
+    {"vkGetSwapchainImagesKHR",true,ServiceAdapter::VkSwapchainImages},
+    {"vkAcquireNextImageKHR",true,ServiceAdapter::VkSwapchainAcquire},
+    {"vkQueuePresentKHR",true,ServiceAdapter::VkSwapchainPresent},
+    {"vkDestroySwapchainKHR",false,ServiceAdapter::VkSwapchainDestroy},
+    {"vkCreateSampler",true,ServiceAdapter::VkSamplerCreate},
+    {"vkDestroySampler",false,ServiceAdapter::VkSamplerDestroy},
+    {"vkCreateDescriptorSetLayout",true,ServiceAdapter::VkDescriptorLayoutCreate},
+    {"vkDestroyDescriptorSetLayout",false,ServiceAdapter::VkDescriptorLayoutDestroy},
+    {"vkCreateImageView",true,ServiceAdapter::VkImageViewCreate},
+    {"vkDestroyImageView",false,ServiceAdapter::VkImageViewDestroy},
+    {"vkCreateFramebuffer",true,ServiceAdapter::VkFramebufferCreate},
+    {"vkDestroyFramebuffer",false,ServiceAdapter::VkFramebufferDestroy},
+    {"vkCreateBuffer",true,ServiceAdapter::VkBufferCreate},
+    {"vkDestroyBuffer",false,ServiceAdapter::VkBufferDestroy},
+    {"vkGetBufferMemoryRequirements",false,ServiceAdapter::VkBufferRequirements},
+    {"vkAllocateMemory",true,ServiceAdapter::VkMemoryAllocate},
+    {"vkBindBufferMemory",true,ServiceAdapter::VkBufferBind},
+    {"vkMapMemory",true,ServiceAdapter::VkMemoryMap},
+    {"vkUnmapMemory",false,ServiceAdapter::VkMemoryUnmap},
+    {"vkFreeMemory",false,ServiceAdapter::VkMemoryFree},
+    {"vkCreatePipelineLayout",true,ServiceAdapter::VkPipelineLayoutCreate},
+    {"vkDestroyPipelineLayout",false,ServiceAdapter::VkPipelineLayoutDestroy},
+    {"vkCreateGraphicsPipelines",true,ServiceAdapter::VkGraphicsPipelinesCreate},
+    {"vkDestroyPipeline",false,ServiceAdapter::VkPipelineDestroy},
+    {"vkAllocateDescriptorSets",true,ServiceAdapter::VkDescriptorSetsAllocate},
+    {"vkUpdateDescriptorSets",false,ServiceAdapter::VkDescriptorSetsUpdate},
+    {"vkCreateQueryPool",true,ServiceAdapter::VkQueryPoolCreate},
+    {"vkGetQueryPoolResults",true,ServiceAdapter::VkQueryPoolResults},
+    {"vkDestroyQueryPool",false,ServiceAdapter::VkQueryPoolDestroy},
+    {"vkCreateImage",true,ServiceAdapter::VkImageCreate},
+    {"vkDestroyImage",false,ServiceAdapter::VkImageDestroy},
+    {"vkGetImageMemoryRequirements",false,ServiceAdapter::VkImageRequirements},
+    {"vkGetImageMemoryRequirements2",false,ServiceAdapter::VkImageRequirements2},
+    {"vkGetBufferMemoryRequirements2",false,ServiceAdapter::VkBufferRequirements2},
+    {"vkBindImageMemory",true,ServiceAdapter::VkImageBind},
+    {"vkBindImageMemory2",true,ServiceAdapter::VkImageBind2},
+    {"vkBindBufferMemory2",true,ServiceAdapter::VkBufferBind2},
+    {"vkResetCommandBuffer",true,ServiceAdapter::VkCommandBufferReset},
+    {"vkBeginCommandBuffer",true,ServiceAdapter::VkCommandBufferBegin},
+    {"vkEndCommandBuffer",true,ServiceAdapter::VkCommandBufferEnd},
+    {"vkCmdBindPipeline",false,ServiceAdapter::VkCmdBindPipeline},
+    {"vkCmdBindDescriptorSets",false,ServiceAdapter::VkCmdBindDescriptorSets},
+    {"vkCmdBindVertexBuffers",false,ServiceAdapter::VkCmdBindVertexBuffers},
+    {"vkCmdBindIndexBuffer",false,ServiceAdapter::VkCmdBindIndexBuffer},
+    {"vkCmdDraw",false,ServiceAdapter::VkCmdDraw},
+    {"vkCmdDrawIndexed",false,ServiceAdapter::VkCmdDrawIndexed},
+    {"vkCmdDispatch",false,ServiceAdapter::VkCmdDispatch},
+    {"vkCmdSetViewport",false,ServiceAdapter::VkCmdSetViewport},
+    {"vkCmdSetScissor",false,ServiceAdapter::VkCmdSetScissor},
+    {"vkCmdWriteTimestamp",false,ServiceAdapter::VkCmdWriteTimestamp},
+    {"vkCmdResetQueryPool",false,ServiceAdapter::VkCmdResetQueryPool},
+    {"vkCmdBeginQuery",false,ServiceAdapter::VkCmdBeginQuery},
+    {"vkCmdEndQuery",false,ServiceAdapter::VkCmdEndQuery},
+    {"vkCmdCopyQueryPoolResults",false,ServiceAdapter::VkCmdCopyQueryPoolResults},
+    {"vkCmdPushConstants",false,ServiceAdapter::VkCmdPushConstants},
+    {"vkCmdPipelineBarrier",false,ServiceAdapter::VkCmdPipelineBarrier},
+    {"vkCmdCopyBuffer",false,ServiceAdapter::VkCmdCopyBuffer},
+    {"vkCmdCopyBufferToImage",false,ServiceAdapter::VkCmdCopyBufferToImage},
+    {"vkCmdCopyImageToBuffer",false,ServiceAdapter::VkCmdCopyImageToBuffer},
+    {"vkCmdCopyImage",false,ServiceAdapter::VkCmdCopyImage},
+    {"vkCmdBlitImage",false,ServiceAdapter::VkCmdBlitImage},
+    {"vkCmdBeginRenderPass",false,ServiceAdapter::VkCmdBeginRenderPass},
+    {"vkCmdNextSubpass",false,ServiceAdapter::VkCmdNextSubpass},
+    {"vkCmdEndRenderPass",false,ServiceAdapter::VkCmdEndRenderPass},
+    {"vkGetImageSubresourceLayout",false,ServiceAdapter::VkImageSubresourceLayout},
+    {"vkFlushMappedMemoryRanges",true,ServiceAdapter::VkMappedRangesSync},
+    {"vkInvalidateMappedMemoryRanges",true,ServiceAdapter::VkMappedRangesSync},
+    {"vkQueueSubmit",true,ServiceAdapter::VkQueueSubmit},
+    {"vkQueueWaitIdle",true,ServiceAdapter::VkQueueWaitIdle},
+    {"vkDeviceWaitIdle",true,ServiceAdapter::VkDeviceWaitIdle},
+    {"vkCreatePipelineCache",true,ServiceAdapter::VkPipelineCacheCreate},
+    {"vkDestroyPipelineCache",false,ServiceAdapter::VkPipelineCacheDestroy},
+    {"vkGetPipelineCacheData",true,ServiceAdapter::VkPipelineCacheData},
+    {"vkMergePipelineCaches",true,ServiceAdapter::VkPipelineCacheMerge},
     {"memcpy",false,ServiceAdapter::MemoryCopy},{"memmove",false,ServiceAdapter::MemoryMove},
     {"memset",false,ServiceAdapter::MemorySet},
     {"__aeabi_memcpy",false,ServiceAdapter::MemoryCopy},
@@ -120,6 +227,21 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn5prepo10PlayReport4SaveEv",true,ServiceAdapter::Self},
     {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE",true,ServiceAdapter::SelfUid},
     {"_ZN2nn2oe18GetDesiredLanguageEv",false,ServiceAdapter::Struct8Result0},
+    // Offline web applets share the native host's real web view and input path.
+    {"_ZN2nn3web17OfflineWebSessionC1Ev",false,ServiceAdapter::Self},
+    {"_ZN2nn3web17OfflineWebSessionC2Ev",false,ServiceAdapter::Self,"_ZN2nn3web17OfflineWebSessionC1Ev"},
+    {"_ZN2nn3web17OfflineWebSessionD1Ev",false,ServiceAdapter::Self},
+    {"_ZN2nn3web17OfflineWebSessionD2Ev",false,ServiceAdapter::Self,"_ZN2nn3web17OfflineWebSessionD1Ev"},
+    {"_ZN2nn3web17OfflineWebSession17GetWorkBufferSizeEv",true},
+    {"_ZN2nn3web17OfflineWebSession10InitializeEPvj",false,ServiceAdapter::WebInitialize,"_ZN2nn3web17OfflineWebSession10InitializeEPvm"},
+    {"_ZN2nn3web17OfflineWebSession8FinalizeEv",false,ServiceAdapter::Self},
+    {"_ZN2nn3web17OfflineWebSession5StartEPPNS_2os15SystemEventTypeERKNS0_22ShowOfflineHtmlPageArgE",true,ServiceAdapter::WebStart,"dm_arm32_web_start"},
+    {"_ZN2nn3web17OfflineWebSession6AppearEv",true,ServiceAdapter::Self},
+    {"_ZN2nn3web17OfflineWebSession21TrySendContentMessageEPKcj",true,ServiceAdapter::WebSend,"_ZN2nn3web17OfflineWebSession21TrySendContentMessageEPKcm"},
+    {"_ZN2nn3web17OfflineWebSession24TryReceiveContentMessageEPjPcj",true,ServiceAdapter::WebReceive,"_ZN2nn3web17OfflineWebSession24TryReceiveContentMessageEPmPcm"},
+    {"_ZNK2nn3web17OfflineWebSession16NeedsWaitForExitEv",true,ServiceAdapter::Self},
+    {"_ZN2nn3web17OfflineWebSession11RequestExitEv",false,ServiceAdapter::Self},
+    {"_ZN2nn3web17OfflineWebSession11WaitForExitEPNS0_26OfflineHtmlPageReturnValueE",true,ServiceAdapter::WebWait},
     {"_ZN2nn4time10InitializeEv",true},
     {"_ZN2nn4time8FinalizeEv",true},
     {"_ZN2nn4time13IsInitializedEv",true},
@@ -150,6 +272,9 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE",false,ServiceAdapter::HidBindStyle},
     {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj",false,ServiceAdapter::HidStateSingle},
     {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",false,ServiceAdapter::HidStateSingle},
+    {"_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj",false,ServiceAdapter::HidStateSingle},
+    {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj",false,ServiceAdapter::HidStateSingle},
+    {"_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj",false,ServiceAdapter::HidStateSingle},
     {"_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::MotionStateSingle},
     {"_ZN2nn3hid18SwapNpadAssignmentERKjS2_",false,ServiceAdapter::Ref32Pair},
     {"_ZN2nn3hid20GetNpadJoyAssignmentERKj",true,ServiceAdapter::Ref32},
@@ -165,10 +290,13 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",true,ServiceAdapter::HidHandles},
     {"_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",true,ServiceAdapter::HidHandles},
     {"_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE",false,ServiceAdapter::Ref32Pair},
+    {"_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE",true,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE",true,ServiceAdapter::Ref32},
     {"_ZN2nn3hid25EnableSixAxisSensorFusionERKNS0_19SixAxisSensorHandleEb",false,ServiceAdapter::SelfInt},
     {"_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::Ref32},
     {"_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE",false,ServiceAdapter::Ref32},
     {"_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE",false,ServiceAdapter::Ref32},
+    {"_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE",false,ServiceAdapter::VibrationInfo},
     {"_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",false,ServiceAdapter::VibrationValue},
     {"_ZN2nn3hid20IsVibrationPermittedEv",true},
     {"_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi",true,ServiceAdapter::VibrationBatch},
@@ -195,9 +323,11 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE",true,ServiceAdapter::UserOpen},
     {"_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE",true,ServiceAdapter::UserTryOpen},
     {"_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE",true,ServiceAdapter::UserOpenUid},
+    {"_ZN2nn7account12PopOpenUsersEPiPNS0_10UserHandleEi",false,ServiceAdapter::UserPop},
     {"_ZN2nn7account9CloseUserERKNS0_10UserHandleE",false,ServiceAdapter::UserClose},
     {"_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE",true,ServiceAdapter::UidOut},
     {"_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE",true,ServiceAdapter::UserId},
+    {"_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE",true,ServiceAdapter::Nickname},
     {"_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
     {"_ZN2nn5audio29IsValidAudioRendererParameterERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
     {"_ZN2nn5audio36GetAudioRendererConfigWorkBufferSizeERKNS0_22AudioRendererParameterE",true,ServiceAdapter::AudioWorkSize},
@@ -276,6 +406,10 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2oe28SetResumeNotificationEnabledEb",false,ServiceAdapter::Int1},
     {"_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE",false,ServiceAdapter::Int1},
     {"_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb",false,ServiceAdapter::Int1},
+    {"_ZN2nn2oe15EnableRecordingEv",false},
+    {"_ZN2nn2oe16DisableRecordingEv",false},
+    {"_ZN2nn2oe21TryPopLaunchParameterEPjPvj",true,ServiceAdapter::LaunchParameter},
+    {"_ZN2nn2oe14ExecuteProgramEiPKvj",false,ServiceAdapter::OeExecuteProgram,"_ZN2nn2oe14ExecuteProgramEiPKvm"},
     // Legacy applet and newer oe APIs request the same CPU boost policy.
     {"_ZN2nn6applet15SetCpuBoostModeEi",false,ServiceAdapter::Int1,"_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE"},
     {"_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE",false,ServiceAdapter::Int1},
@@ -289,6 +423,7 @@ constexpr ServiceBinding ServiceBindings[] = {
     {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE",true,ServiceAdapter::ViLayer},
     {"_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE",true,ServiceAdapter::ViWindow},
     {"_ZN2nn2vi19SetLayerScalingModeEPNS0_5LayerENS0_11ScalingModeE",true,ServiceAdapter::ViScaling},
+    {"_ZN2nn2vi12SetLayerCropEPNS0_5LayerEiiii",true,ServiceAdapter::ViCrop},
     {"_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE",false,ServiceAdapter::ViReleaseDisplay},
     {"_ZN2nn2vi12DestroyLayerEPNS0_5LayerE",false,ServiceAdapter::ViReleaseLayer},
     {"_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvj",false,ServiceAdapter::BufferSize2,
@@ -339,7 +474,12 @@ class Runtime final:public Dynarmic::A32::UserCallbacks {
     std::map<u32,TransferMemory> transfers;
     struct StackAlias{u32 source,size;};std::map<u32,StackAlias> stack_aliases;
     struct NativeObject{void* pointer;std::string kind;};
-    std::map<u32,NativeObject> native_objects;u32 next_object=ObjectTokenBase+16;
+    std::map<u32,NativeObject> native_objects;
+    std::map<std::pair<void*,std::string>,u32> tokens_by_native_object;
+    u32 next_object=ObjectTokenBase+16;
+    struct VulkanMemory {u64 size;u32 mapped_address=0;};
+    // Like the backing regions, allocation sizes and mappings are guarded by memory_mutex.
+    std::map<u32,VulkanMemory> vulkan_memory;
     std::map<u32,u64> file_handles,directory_handles;
     std::map<u32,std::array<u64,3>> user_handles;
     std::vector<Module> modules;
@@ -506,11 +646,11 @@ public:
     }
     void log(const std::string& s){host.log(s.c_str());}
     static std::string hex(u64 n){std::ostringstream s;s<<"0x"<<std::hex<<n;return s.str();}
-    Region& map(u32 base,size_t size,unsigned permission,const std::string& name,uint8_t* backing=nullptr){
+    Region& map(u32 base,size_t size,unsigned permission,const std::string& name,uint8_t* backing=nullptr,bool round_size=true){
         std::lock_guard<GuestMemoryMutex> lock(memory_mutex);
         if(!size || u64(base)+size>0x100000000ull)throw std::runtime_error("invalid guest mapping");
         for(auto& [b,r]:regions)if(u64(base)<u64(b)+r->size && u64(b)<u64(base)+size)throw std::runtime_error("overlapping guest mappings");
-        auto region=std::make_unique<Region>(base,size,permission,name,backing);auto* result=region.get();regions.emplace(base,std::move(region));return *result;
+        auto region=std::make_unique<Region>(base,size,permission,name,backing,round_size);auto* result=region.get();regions.emplace(base,std::move(region));return *result;
     }
     Region* region(u32 address,size_t length){
         std::optional<GuestMemoryRead> lock;if(!thread().executing)lock.emplace(memory_mutex);
@@ -641,9 +781,20 @@ public:
     u32 object_token(void* value,const std::string& kind){
         std::lock_guard<ObjectMutex> lock(object_mutex);
         if(!value)return 0;
-        for(auto& [token,o]:native_objects)if(o.pointer==value && o.kind==kind)return token;
-        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 native-object token space exhausted");
-        u32 token=next_object;next_object+=16;native_objects.emplace(token,NativeObject{value,kind});return token;
+        auto key=std::make_pair(value,kind);
+        if(auto it=tokens_by_native_object.find(key);it!=tokens_by_native_object.end())
+            return it->second;
+        if(next_object>=NvnCallBase)throw std::runtime_error("ARM32 native-object token space exhausted");
+        u32 token=next_object;next_object+=16;
+        native_objects.emplace(token,NativeObject{value,kind});
+        tokens_by_native_object.emplace(std::move(key),token);
+        return token;
+    }
+    void forget_native_object(u32 token){
+        auto it=native_objects.find(token);
+        if(it==native_objects.end())return;
+        tokens_by_native_object.erase({it->second.pointer,it->second.kind});
+        native_objects.erase(it);
     }
     void* native_object(u32 token,const std::string& kind){
         std::lock_guard<ObjectMutex> lock(object_mutex);
@@ -808,8 +959,9 @@ public:
         log(std::string("ARM32 core scheduler: ")+(targeted_scheduler?(semaphore_handoff?"targeted semaphore FIFO":"targeted condition FIFO"):"broadcast ticket FIFO")+"; instruction quantum="+std::to_string(CpuQuantum));
         auto& stack=map(StackBase,8<<20,3,"main stack");(void)stack;
         map(ThreadLocalBase,4096,3,"main thread local region");
-        map(ObjectTokenBase,65536,1,"native object tokens");
+        map(ObjectTokenBase,ObjectTokenSpan,1,"native object tokens");
         map(NvnCallBase,65536,5,"NVN call adapters");
+        map(WebEventBase,4096,3,"host applet guest event storage");
         auto& trampoline=map(ReturnPC,4096,5,"host return callbacks");
         for(unsigned i=0;i<6;i++){u32 code[]={0xefffff00u+i,0xe12fff1e};memcpy(trampoline.data+i*16,code,8);}
         for(size_t i=0;i<service_functions.size();i++)if(service_active[i]) {
@@ -1139,6 +1291,254 @@ public:
         if(copy)memmove(dst,src,size);else memset(dst,value,size);
         return true;
     }
+    void write_user_handle(u32 out,const std::array<u64,3>& handle){
+        u32 token;
+        {
+            std::lock_guard<ObjectMutex> lock(object_mutex);
+            if(next_object>=NvnCallBase)throw std::runtime_error("ARM32 handle token space exhausted");
+            token=next_object;next_object+=16;
+            user_handles.emplace(token,handle);
+        }
+        // Preserve the 16-byte UID and return a guest token for the native session.
+        write<u64>(out,handle[0]);
+        write<u64>(out+8,handle[1]);
+        write<u32>(out+16,token);
+    }
+    void* vulkan_object(u64 token,const char* kind){
+        if(!token)return nullptr;
+        if(token>UINT32_MAX)throw std::runtime_error("invalid ARM32 Vulkan handle");
+        return native_object(static_cast<u32>(token),kind);
+    }
+    std::vector<const char*> read_vulkan_names(u32 address,u32 count,std::vector<std::string>& names){
+        if(count)pointer(address,size_t(count)*sizeof(u32),false);
+        names.reserve(count);
+        for(u32 i=0;i<count;i++)names.push_back(string(read<u32>(address+4*i)));
+        std::vector<const char*> pointers;
+        pointers.reserve(count);
+        for(const auto& name:names)pointers.push_back(name.c_str());
+        return pointers;
+    }
+    u32 create_vulkan_instance(void* fn,u32 create_info,u32 out){
+        // Both guest structures are arrays of AAPCS32 words. The LP64
+        // host renderer consumes host strings and returns a host handle.
+        struct GuestInstanceInfo {
+            u32 type,next,flags,application,layer_count,layers,extension_count,extensions;
+        };
+        struct GuestApplicationInfo {
+            u32 type,next,name,version,engine,engine_version,api_version;
+        };
+        GuestInstanceInfo guest;
+        memcpy(&guest,pointer(create_info,sizeof(guest),false),sizeof(guest));
+        pointer(out,4,true);
+        VkApplicationInfo app{};
+        std::string app_name,engine_name;
+        if(guest.application){
+            GuestApplicationInfo info;
+            memcpy(&info,pointer(guest.application,sizeof(info),false),sizeof(info));
+            if(info.name)app_name=string(info.name);
+            if(info.engine)engine_name=string(info.engine);
+            app={static_cast<VkStructureType>(info.type),nullptr,info.name?app_name.c_str():nullptr,
+                 info.version,info.engine?engine_name.c_str():nullptr,info.engine_version,info.api_version};
+        }
+        std::vector<std::string> layer_names,extension_names;
+        auto layers=read_vulkan_names(guest.layers,guest.layer_count,layer_names);
+        auto extensions=read_vulkan_names(guest.extensions,guest.extension_count,extension_names);
+        // The current host ignores instance extension chains and allocators.
+        VkInstanceCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,
+                                  guest.application?&app:nullptr,guest.layer_count,layers.data(),
+                                  guest.extension_count,extensions.data()};
+        VkInstance instance=nullptr;
+        VkResult result=reinterpret_cast<PFN_vkCreateInstance>(fn)(&info,nullptr,&instance);
+        if(result==VK_SUCCESS)write<u32>(out,object_token(instance,"Vulkan instance"));
+        return static_cast<u32>(result);
+    }
+    u32 create_vulkan_device(void* fn,u32 physical,u32 create_info,u32 out){
+        struct GuestDeviceInfo {
+            u32 type,next,flags,queue_count,queues,layer_count,layers,extension_count,extensions,features;
+        };
+        struct GuestQueueInfo {
+            u32 type,next,flags,family,count,priorities;
+        };
+        GuestDeviceInfo guest;
+        memcpy(&guest,pointer(create_info,sizeof(guest),false),sizeof(guest));
+        pointer(out,4,true);
+        auto device=static_cast<VkPhysicalDevice>(native_object(physical,"Vulkan physical device"));
+        if(guest.queue_count)pointer(guest.queues,size_t(guest.queue_count)*sizeof(GuestQueueInfo),false);
+        std::vector<VkDeviceQueueCreateInfo> queues;
+        queues.reserve(guest.queue_count);
+        for(u32 i=0;i<guest.queue_count;i++){
+            GuestQueueInfo queue;
+            memcpy(&queue,pointer(guest.queues+i*sizeof(queue),sizeof(queue),false),sizeof(queue));
+            auto* priorities=queue.count?static_cast<const float*>(
+                pointer(queue.priorities,size_t(queue.count)*sizeof(float),false)):nullptr;
+            queues.push_back({static_cast<VkStructureType>(queue.type),nullptr,queue.flags,
+                              queue.family,queue.count,priorities});
+        }
+        std::vector<std::string> layer_names,extension_names;
+        auto layers=read_vulkan_names(guest.layers,guest.layer_count,layer_names);
+        auto extensions=read_vulkan_names(guest.extensions,guest.extension_count,extension_names);
+        const auto* features=guest.features?static_cast<const VkPhysicalDeviceFeatures*>(
+            pointer(guest.features,sizeof(VkPhysicalDeviceFeatures),false)):nullptr;
+        // As for instances, the host does not use allocation callbacks or pNext.
+        VkDeviceCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,guest.queue_count,queues.data(),
+                                guest.layer_count,layers.data(),guest.extension_count,extensions.data(),features};
+        VkDevice logical=nullptr;
+        VkResult result=reinterpret_cast<PFN_vkCreateDevice>(fn)(device,&info,nullptr,&logical);
+        if(result==VK_SUCCESS)write<u32>(out,object_token(logical,"Vulkan device"));
+        return static_cast<u32>(result);
+    }
+    u32 create_vulkan_render_pass(void* fn,u32 logical,u32 create_info,u32 out){
+        struct GuestRenderPassInfo {
+            u32 type,next,flags,attachment_count,attachments,subpass_count,subpasses,dependency_count,dependencies;
+        };
+        struct GuestSubpass {
+            u32 flags,bind_point,input_count,inputs,color_count,colors,resolves,depth,preserve_count,preserve;
+        };
+        GuestRenderPassInfo guest;
+        memcpy(&guest,pointer(create_info,sizeof(guest),false),sizeof(guest));
+        pointer(out,sizeof(u64),true);
+        auto device=static_cast<VkDevice>(native_object(logical,"Vulkan device"));
+        static_assert(sizeof(VkAttachmentDescription)==36 && sizeof(VkAttachmentReference)==8 &&
+                      sizeof(VkSubpassDependency)==28);
+        auto refs=[&](u32 address,u32 count){
+            return count?static_cast<const VkAttachmentReference*>(
+                pointer(address,size_t(count)*sizeof(VkAttachmentReference),false)):nullptr;
+        };
+        if(guest.subpass_count)pointer(guest.subpasses,size_t(guest.subpass_count)*sizeof(GuestSubpass),false);
+        std::vector<VkSubpassDescription> subpasses;
+        subpasses.reserve(guest.subpass_count);
+        for(u32 i=0;i<guest.subpass_count;i++){
+            GuestSubpass sub;
+            memcpy(&sub,pointer(guest.subpasses+i*sizeof(sub),sizeof(sub),false),sizeof(sub));
+            auto* preserve=sub.preserve_count?static_cast<const u32*>(
+                pointer(sub.preserve,size_t(sub.preserve_count)*sizeof(u32),false)):nullptr;
+            subpasses.push_back({sub.flags,static_cast<VkPipelineBindPoint>(sub.bind_point),sub.input_count,
+                                 refs(sub.inputs,sub.input_count),sub.color_count,refs(sub.colors,sub.color_count),
+                                 sub.resolves?refs(sub.resolves,sub.color_count):nullptr,
+                                 sub.depth?refs(sub.depth,1):nullptr,sub.preserve_count,preserve});
+        }
+        auto* attachments=guest.attachment_count?static_cast<const VkAttachmentDescription*>(
+            pointer(guest.attachments,size_t(guest.attachment_count)*sizeof(VkAttachmentDescription),false)):nullptr;
+        auto* dependencies=guest.dependency_count?static_cast<const VkSubpassDependency*>(
+            pointer(guest.dependencies,size_t(guest.dependency_count)*sizeof(VkSubpassDependency),false)):nullptr;
+        VkRenderPassCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,guest.attachment_count,
+                                    attachments,guest.subpass_count,subpasses.data(),guest.dependency_count,dependencies};
+        VkRenderPass pass=VK_NULL_HANDLE;
+        VkResult result=reinterpret_cast<PFN_vkCreateRenderPass>(fn)(device,&info,nullptr,&pass);
+        if(result==VK_SUCCESS)write<u64>(out,object_token(pass,"Vulkan render pass"));
+        return static_cast<u32>(result);
+    }
+    u32 create_vulkan_swapchain(void* fn,u32 logical,u32 create_info,u32 out){
+        struct GuestSwapchainInfo {
+            u32 type,next,flags;
+            alignas(8) u64 surface;
+            u32 min_images,format,color_space,width,height,layers,usage,sharing,family_count,families;
+            u32 transform,alpha,present_mode,clipped;
+            u64 old_swapchain;
+        };
+        static_assert(sizeof(GuestSwapchainInfo)==88 && offsetof(GuestSwapchainInfo,surface)==16 &&
+                      offsetof(GuestSwapchainInfo,old_swapchain)==80);
+        GuestSwapchainInfo guest;
+        memcpy(&guest,pointer(create_info,sizeof(guest),false),sizeof(guest));
+        pointer(out,sizeof(u64),true);
+        auto device=static_cast<VkDevice>(native_object(logical,"Vulkan device"));
+        auto surface=static_cast<VkSurfaceKHR>(vulkan_object(guest.surface,"Vulkan surface"));
+        auto old_swapchain=static_cast<VkSwapchainKHR>(vulkan_object(guest.old_swapchain,"Vulkan swapchain"));
+        const bool concurrent=guest.sharing==VK_SHARING_MODE_CONCURRENT;
+        auto* families=concurrent && guest.family_count?static_cast<const u32*>(
+            pointer(guest.families,size_t(guest.family_count)*sizeof(u32),false)):nullptr;
+        VkSwapchainCreateInfoKHR info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,surface,guest.min_images,
+                                     static_cast<VkFormat>(guest.format),static_cast<VkColorSpaceKHR>(guest.color_space),
+                                     {guest.width,guest.height},guest.layers,guest.usage,static_cast<VkSharingMode>(guest.sharing),
+                                     concurrent?guest.family_count:0,families,static_cast<VkSurfaceTransformFlagBitsKHR>(guest.transform),
+                                     static_cast<VkCompositeAlphaFlagBitsKHR>(guest.alpha),static_cast<VkPresentModeKHR>(guest.present_mode),
+                                     guest.clipped,old_swapchain};
+        VkSwapchainKHR swapchain=VK_NULL_HANDLE;
+        VkResult result=reinterpret_cast<PFN_vkCreateSwapchainKHR>(fn)(device,&info,nullptr,&swapchain);
+        if(result==VK_SUCCESS)write<u64>(out,object_token(swapchain,"Vulkan swapchain"));
+        return static_cast<u32>(result);
+    }
+    u32 create_vulkan_descriptor_layout(void* fn,u32 logical,u32 create_info,u32 out){
+        struct GuestLayoutInfo {u32 type,next,flags,count,bindings;};
+        struct GuestLayoutBinding {u32 binding,type,count,stages,samplers;};
+        GuestLayoutInfo guest;
+        memcpy(&guest,pointer(create_info,sizeof(guest),false),sizeof(guest));
+        pointer(out,sizeof(u64),true);
+        auto device=static_cast<VkDevice>(native_object(logical,"Vulkan device"));
+        if(guest.count)pointer(guest.bindings,size_t(guest.count)*sizeof(GuestLayoutBinding),false);
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        bindings.reserve(guest.count);
+        std::vector<std::vector<VkSampler>> samplers(guest.count);
+        for(u32 i=0;i<guest.count;i++){
+            GuestLayoutBinding binding;
+            memcpy(&binding,pointer(guest.bindings+i*sizeof(binding),sizeof(binding),false),sizeof(binding));
+            auto type=static_cast<VkDescriptorType>(binding.type);
+            if(binding.samplers && (type==VK_DESCRIPTOR_TYPE_SAMPLER || type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)){
+                if(binding.count)pointer(binding.samplers,size_t(binding.count)*sizeof(u64),false);
+                samplers[i].reserve(binding.count);
+                for(u32 j=0;j<binding.count;j++)
+                    samplers[i].push_back(static_cast<VkSampler>(vulkan_object(read<u64>(binding.samplers+8*j),"Vulkan sampler")));
+            }
+            bindings.push_back({binding.binding,type,binding.count,binding.stages,
+                                samplers[i].empty()?nullptr:samplers[i].data()});
+        }
+        VkDescriptorSetLayoutCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,
+                                             guest.count,bindings.data()};
+        VkDescriptorSetLayout layout=VK_NULL_HANDLE;
+        VkResult result=reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(fn)(device,&info,nullptr,&layout);
+        if(result==VK_SUCCESS)write<u64>(out,object_token(layout,"Vulkan descriptor set layout"));
+        return static_cast<u32>(result);
+    }
+    template<class Handle,class Destroy>
+    void destroy_vulkan_device_object(void* fn,u32 logical,u64 token,const char* kind){
+        if(!token)return;
+        auto device=static_cast<VkDevice>(native_object(logical,"Vulkan device"));
+        auto object=static_cast<Handle>(vulkan_object(token,kind));
+        reinterpret_cast<Destroy>(fn)(device,object,nullptr);
+        std::lock_guard<ObjectMutex> lock(object_mutex);
+        forget_native_object(static_cast<u32>(token));
+    }
+    u32 vulkan_mapping_address(u64 size){
+        // Search the gaps outside the heap, thread locals, callbacks and stack.
+        // Modules and existing mappings further constrain each range.
+        auto search=[&](u64 candidate,u64 limit){
+            for(const auto& [base,existing]:regions){
+                if(base>=limit)break;
+                if(u64(base)+existing->size<=candidate)continue;
+                if(base>=candidate && size<=base-candidate)return static_cast<u32>(candidate);
+                candidate=(u64(base)+existing->size+4095)&~4095ull;
+                if(candidate>=limit)return 0u;
+            }
+            return size<=limit-candidate?static_cast<u32>(candidate):0u;
+        };
+        u32 address=search(NvnCallBase+65536,StackBase);
+        return address?address:search(65536,HeapBase);
+    }
+    u32 map_vulkan_memory(void* fn,u32 logical,u64 handle,u64 offset,u64 requested,u32 flags,u32 out){
+        pointer(out,4,true);
+        auto device=static_cast<VkDevice>(native_object(logical,"Vulkan device"));
+        auto memory=static_cast<VkDeviceMemory>(vulkan_object(handle,"Vulkan memory"));
+        std::lock_guard<GuestMemoryMutex> lock(memory_mutex);
+        auto allocation=vulkan_memory.find(static_cast<u32>(handle));
+        if(allocation==vulkan_memory.end() || allocation->second.mapped_address || offset>=allocation->second.size)
+            return static_cast<u32>(VK_ERROR_MEMORY_MAP_FAILED);
+        const u64 remaining=allocation->second.size-offset;
+        const u64 size=requested==VK_WHOLE_SIZE?remaining:requested;
+        if(!size || size>remaining)return static_cast<u32>(VK_ERROR_MEMORY_MAP_FAILED);
+        const u32 address=vulkan_mapping_address(size);
+        if(!address)return static_cast<u32>(VK_ERROR_MEMORY_MAP_FAILED);
+
+        void* data=nullptr;
+        VkResult result=reinterpret_cast<PFN_vkMapMemory>(fn)(device,memory,offset,size,flags,&data);
+        if(result!=VK_SUCCESS)return static_cast<u32>(result);
+        if(!data)throw std::runtime_error("Vulkan memory map returned no backing");
+        // An external buffer may end in a partial page. Only publish the
+        // bytes Vulkan mapped, leaving trailing bytes inaccessible to the guest.
+        map(address,size,3,"Vulkan mapped memory",static_cast<uint8_t*>(data),false);
+        allocation->second.mapped_address=address;
+        write<u32>(out,address);
+        return static_cast<u32>(VK_SUCCESS);
+    }
     void invoke_service(size_t i){
         auto& r=regs();
             try{
@@ -1146,6 +1546,18 @@ public:
                 bool report;{std::lock_guard<ObjectMutex> lock(object_mutex);report=verbose_trace||!service_printed[i];service_printed[i]=true;}
                 if(report)log(std::string("ARM32 -> NXNative ")+binding.name);
                 switch(binding.adapter){
+                case ServiceAdapter::OeExecuteProgram:{
+                    // AArch32 oe::ExecuteProgram(int, const void*, uint32_t) has
+                    // a 32-bit size_t. The existing Mac HLE receives the same
+                    // parameter bytes, performs the program handoff, and never
+                    // returns to the guest's trap after ExecuteProgram.
+                    if(r[2]>16*1024*1024)
+                        throw std::runtime_error("ARM32 ExecuteProgram parameters exceed 16 MiB");
+                    const void* data=r[2]?pointer(r[1],r[2],false):nullptr;
+                    reinterpret_cast<void(*)(int,const void*,size_t)>(fn)(
+                        static_cast<int32_t>(r[0]),data,r[2]);
+                    throw std::runtime_error("ARM32 ExecuteProgram returned unexpectedly");
+                }
                 case ServiceAdapter::MemoryCopy:case ServiceAdapter::MemoryMove:
                 case ServiceAdapter::MemorySet:case ServiceAdapter::AeabiSet:case ServiceAdapter::MemoryClear:{
                     auto args=r;
@@ -1162,6 +1574,26 @@ public:
                     r[0]=reinterpret_cast<u32(*)(const char*,u64,void*,size_t)>(fn)(name.c_str(),u64(r[2])|(u64(r[3])<<32),pointer(cache,size,true),size);break;
                 }
 
+                case ServiceAdapter::WebInitialize:
+                    reinterpret_cast<void(*)(void*,void*,size_t)>(fn)(pointer(r[0],4,false),pointer(r[1],r[2],true),r[2]);break;
+                case ServiceAdapter::WebStart:{
+                    u32 out=r[1];if(out)pointer(out,4,true);
+                    auto* self=pointer(r[0],4,false);auto* arg=pointer(r[2],0x2000,false);
+                    r[0]=reinterpret_cast<u32(*)(void*,void*,const void*)>(fn)(self,pointer(WebEventBase,0x100,true),arg);
+                    if(!r[0] && out)write<u32>(out,WebEventBase);
+                    break;
+                }
+                case ServiceAdapter::WebSend:
+                    r[0]=reinterpret_cast<u32(*)(void*,const char*,size_t)>(fn)(pointer(r[0],4,false),static_cast<const char*>(pointer(r[1],r[2],false)),r[2]);break;
+                case ServiceAdapter::WebReceive:{
+                    u32 out=r[1];if(out)pointer(out,4,true);size_t received=0;
+                    r[0]=reinterpret_cast<u32(*)(void*,size_t*,char*,size_t)>(fn)(pointer(r[0],4,false),out?&received:nullptr,static_cast<char*>(pointer(r[2],r[3],true)),r[3]);
+                    if(r[0] && out){if(received>UINT32_MAX)throw std::runtime_error("ARM32 web message size exceeds ABI");write<u32>(out,received);}break;
+                }
+                case ServiceAdapter::WebWait:{
+                    auto* out=r[1]?pointer(r[1],0x1010,true):nullptr;
+                    r[0]=reinterpret_cast<u32(*)(void*,void*)>(fn)(pointer(r[0],4,false),out);break;
+                }
                 case ServiceAdapter::Self:
                     if(binding.returns_result)r[0]=reinterpret_cast<u32(*)(void*)>(fn)(pointer(r[0],4,false));
                     else reinterpret_cast<void(*)(void*)>(fn)(pointer(r[0],4,false));break;
@@ -1330,6 +1762,12 @@ public:
                     r[0]=count?reinterpret_cast<int(*)(void*,int)>(fn)(pointer(r[0],size_t(count)*0x290,true),count):0;
                     break;
                 }
+                case ServiceAdapter::VibrationInfo:{
+                    auto* info=static_cast<u32*>(pointer(r[0],8,true));
+                    const auto* handle=static_cast<const u32*>(pointer(r[1],4,false));
+                    reinterpret_cast<void(*)(u32*,const u32*)>(fn)(info,handle);
+                    break;
+                }
                 case ServiceAdapter::VibrationValue:
                     reinterpret_cast<void(*)(const void*,const void*)>(fn)(pointer(r[0],4,false),pointer(r[1],16,false));break;
                 case ServiceAdapter::HidHandles:{
@@ -1378,16 +1816,33 @@ public:
                     u32 rc=binding.adapter==ServiceAdapter::UserOpenUid?
                         reinterpret_cast<u32(*)(void*,const void*)>(fn)(handle.data(),pointer(r[1],16,false)):
                         reinterpret_cast<u32(*)(void*)>(fn)(handle.data());
-                    if(attempt?rc!=0:rc==0){u32 token;{std::lock_guard<ObjectMutex> lock(object_mutex);
-                        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
-                        token=next_object;next_object+=16;user_handles.emplace(token,handle);}
-                        write<u64>(out,handle[0]);write<u64>(out+8,handle[1]);write<u32>(out+16,token);}
+                    if(attempt?rc!=0:rc==0)write_user_handle(out,handle);
                     r[0]=rc;break;
+                }
+                case ServiceAdapter::UserPop:{
+                    // The account service can hand over eight users. Guest handles have
+                    // a 24-byte array stride, including padding after the session word.
+                    std::array<std::array<u64,3>,8> handles{};
+                    const u32 out=r[0],users=r[1];
+                    const int capacity=users?std::clamp<int>(int32_t(r[2]),0,int(handles.size())):0;
+                    if(out)pointer(out,4,true);
+                    if(capacity)pointer(users,24*size_t(capacity),true);
+                    int count=0;
+                    reinterpret_cast<void(*)(int*,void*,int)>(fn)(&count,handles.data(),capacity);
+                    if(count<0 || count>capacity)throw std::runtime_error("invalid popped ARM32 user count");
+                    for(int i=0;i<count;i++)write_user_handle(users+24*u32(i),handles[i]);
+                    if(out)write<int>(out,count);
+                    break;
                 }
                 case ServiceAdapter::UserId:{
                     auto* out=pointer(r[0],16,true);pointer(r[1],16,false);
                     std::array<u64,3> handle{read<u64>(r[1]),read<u64>(r[1]+8),0};
                     r[0]=reinterpret_cast<u32(*)(void*,const void*)>(fn)(out,handle.data());break;
+                }
+                case ServiceAdapter::Nickname:{
+                    auto* out=static_cast<char*>(pointer(r[0],33,true));
+                    r[0]=reinterpret_cast<u32(*)(char*,const void*)>(fn)(out,pointer(r[1],16,false));
+                    break;
                 }
                 case ServiceAdapter::UserClose:{
                     pointer(r[0],20,false);u32 token=read<u32>(r[0]+16);
@@ -1410,7 +1865,7 @@ public:
                     u32 out=r[0];pointer(out,4,true);auto path=string(r[1]);u64 handle=0;
                     u32 rc=reinterpret_cast<u32(*)(u64*,const char*,int)>(fn)(&handle,path.c_str(),r[2]);
                     if(!rc){u32 token;{std::lock_guard<ObjectMutex> lock(object_mutex);
-                        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
+                        if(next_object>=NvnCallBase)throw std::runtime_error("ARM32 handle token space exhausted");
                         token=next_object;next_object+=16;file_handles.emplace(token,handle);}write<u32>(out,token);}
                     r[0]=rc;break;
                 }
@@ -1446,7 +1901,7 @@ public:
                     u32 out=r[0];pointer(out,4,true);auto path=string(r[1]);u64 handle=0;
                     u32 rc=reinterpret_cast<u32(*)(u64*,const char*,int)>(fn)(&handle,path.c_str(),r[2]);
                     if(!rc){u32 token;{std::lock_guard<ObjectMutex> lock(object_mutex);
-                        if(next_object>=ObjectTokenBase+65536)throw std::runtime_error("ARM32 handle token space exhausted");
+                        if(next_object>=NvnCallBase)throw std::runtime_error("ARM32 handle token space exhausted");
                         token=next_object;next_object+=16;directory_handles.emplace(token,handle);}write<u32>(out,token);}
                     r[0]=rc;break;
                 }
@@ -1512,13 +1967,1798 @@ public:
                 }
                 case ServiceAdapter::ViScaling:
                     r[0]=reinterpret_cast<u32(*)(void*,int)>(fn)(native_object(r[0],"layer"),r[1]);break;
+                case ServiceAdapter::ViCrop:
+                    r[0]=reinterpret_cast<u32(*)(void*,int,int,int,int)>(fn)(
+                        native_object(r[0],"layer"),int32_t(r[1]),int32_t(r[2]),
+                        int32_t(r[3]),int32_t(read<u32>(r[13])));break;
                 case ServiceAdapter::ViReleaseLayer:case ServiceAdapter::ViReleaseDisplay:{
                     u32 token=r[0];auto* object=native_object(token,binding.adapter==ServiceAdapter::ViReleaseLayer?"layer":"display");
-                    reinterpret_cast<void(*)(void*)>(fn)(object);{std::lock_guard<ObjectMutex> lock(object_mutex);native_objects.erase(token);}break;
+                    reinterpret_cast<void(*)(void*)>(fn)(object);{std::lock_guard<ObjectMutex> lock(object_mutex);forget_native_object(token);}break;
                 }
                 case ServiceAdapter::BufferSize2:{
                     auto* memory=pointer(r[0],r[1],true);
                     reinterpret_cast<void(*)(void*,size_t)>(fn)(memory,r[1]);break;
+                }
+                case ServiceAdapter::VkCreateInstance:
+                    r[0]=create_vulkan_instance(fn,r[0],r[2]);
+                    break;
+                case ServiceAdapter::VkEnumeratePhysicalDevices:{
+                    auto instance=static_cast<VkInstance>(native_object(r[0],"Vulkan instance"));
+                    const u32 count_out=r[1],devices_out=r[2];
+                    pointer(count_out,4,true);
+                    const u32 capacity=devices_out?read<u32>(count_out):0;
+                    if(capacity)pointer(devices_out,size_t(capacity)*sizeof(u32),true);
+                    std::vector<VkPhysicalDevice> devices(devices_out?std::max(1u,capacity):0);
+                    u32 count=capacity;
+                    VkResult result=reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(fn)(instance,&count,devices_out?devices.data():nullptr);
+                    if(result>=0){
+                        if(devices_out){
+                            if(count>capacity)throw std::runtime_error("host Vulkan device count exceeds ARM32 capacity");
+                            for(u32 i=0;i<count;i++)write<u32>(devices_out+4*i,object_token(devices[i],"Vulkan physical device"));
+                        }
+                        write<u32>(count_out,count);
+                    }
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkPhysicalProperties:{
+                    // AAPCS32 removes the padding and upper word of size_t
+                    // minMemoryMapAlignment. All other fields keep their sizes and alignment.
+                    constexpr size_t limits=offsetof(VkPhysicalDeviceProperties,limits);
+                    constexpr size_t host_size_offset=limits+offsetof(VkPhysicalDeviceLimits,minMemoryMapAlignment);
+                    constexpr size_t host_tail=limits+offsetof(VkPhysicalDeviceLimits,minTexelBufferOffsetAlignment);
+                    constexpr size_t guest_size_offset=596,guest_tail=600,guest_size=816;
+                    static_assert(host_size_offset==600 && host_tail==608 && sizeof(VkPhysicalDeviceProperties)==824);
+                    auto device=static_cast<VkPhysicalDevice>(native_object(r[0],"Vulkan physical device"));
+                    auto* out=static_cast<uint8_t*>(pointer(r[1],guest_size,true));
+                    VkPhysicalDeviceProperties properties{};
+                    reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(fn)(device,&properties);
+                    if(properties.limits.minMemoryMapAlignment>UINT32_MAX)
+                        throw std::runtime_error("host Vulkan alignment exceeds ARM32 width");
+                    const auto* bytes=reinterpret_cast<const uint8_t*>(&properties);
+                    const u32 alignment=static_cast<u32>(properties.limits.minMemoryMapAlignment);
+                    memcpy(out,bytes,guest_size_offset);
+                    memcpy(out+guest_size_offset,&alignment,sizeof(alignment));
+                    memcpy(out+guest_tail,bytes+host_tail,guest_size-guest_tail);
+                    break;
+                }
+                case ServiceAdapter::VkPhysicalMemory:{
+                    // Counts, memory types and 8-byte aligned heaps have the same layout.
+                    static_assert(sizeof(VkPhysicalDeviceMemoryProperties)==520 &&
+                                  offsetof(VkPhysicalDeviceMemoryProperties,memoryHeaps)==264);
+                    auto device=static_cast<VkPhysicalDevice>(native_object(r[0],"Vulkan physical device"));
+                    VkPhysicalDeviceMemoryProperties properties{};
+                    auto* out=pointer(r[1],sizeof(properties),true);
+                    reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(fn)(device,&properties);
+                    memcpy(out,&properties,sizeof(properties));
+                    break;
+                }
+                case ServiceAdapter::VkQueueFamilyProperties:{
+                    static_assert(sizeof(VkQueueFamilyProperties)==24 && alignof(VkQueueFamilyProperties)==4);
+                    auto device=static_cast<VkPhysicalDevice>(native_object(r[0],"Vulkan physical device"));
+                    const u32 count_out=r[1],families_out=r[2];
+                    pointer(count_out,4,true);
+                    u32 count=families_out?read<u32>(count_out):0;
+                    auto* families=families_out?static_cast<VkQueueFamilyProperties*>(
+                        pointer(families_out,size_t(count)*sizeof(VkQueueFamilyProperties),true)):nullptr;
+                    reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(fn)(device,&count,families);
+                    write<u32>(count_out,count);
+                    break;
+                }
+                case ServiceAdapter::VkPhysicalFeatures:{
+                    static_assert(sizeof(VkPhysicalDeviceFeatures)==220 && alignof(VkPhysicalDeviceFeatures)==4);
+                    auto device=static_cast<VkPhysicalDevice>(native_object(r[0],"Vulkan physical device"));
+                    auto* features=static_cast<VkPhysicalDeviceFeatures*>(pointer(r[1],sizeof(VkPhysicalDeviceFeatures),true));
+                    reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(fn)(device,features);
+                    break;
+                }
+                case ServiceAdapter::VkCreateDevice:
+                    r[0]=create_vulkan_device(fn,r[0],r[1],r[3]);
+                    break;
+                case ServiceAdapter::VkGetDeviceQueue:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const u32 out=r[3];
+                    pointer(out,4,true);
+                    VkQueue queue=nullptr;
+                    reinterpret_cast<PFN_vkGetDeviceQueue>(fn)(device,r[1],r[2],&queue);
+                    write<u32>(out,object_token(queue,"Vulkan queue"));
+                    break;
+                }
+                case ServiceAdapter::VkDescriptorPoolCreate:{
+                    struct GuestPoolInfo {u32 type,next,flags,max_sets,size_count,sizes;};
+                    GuestPoolInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    static_assert(sizeof(VkDescriptorPoolSize)==8 && alignof(VkDescriptorPoolSize)==4);
+                    auto* sizes=guest.size_count?static_cast<const VkDescriptorPoolSize*>(
+                        pointer(guest.sizes,size_t(guest.size_count)*sizeof(VkDescriptorPoolSize),false)):nullptr;
+                    VkDescriptorPoolCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,
+                                                    guest.max_sets,guest.size_count,sizes};
+                    VkDescriptorPool pool=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateDescriptorPool>(fn)(device,&info,nullptr,&pool);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(pool,"Vulkan descriptor pool"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkCommandPoolCreate:{
+                    struct GuestPoolInfo {u32 type,next,flags,family;};
+                    GuestPoolInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    VkCommandPoolCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,guest.family};
+                    VkCommandPool pool=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateCommandPool>(fn)(device,&info,nullptr,&pool);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(pool,"Vulkan command pool"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkCommandBuffersAllocate:{
+                    struct GuestAllocateInfo {u32 type,next;u64 pool;u32 level,count;};
+                    GuestAllocateInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[2];
+                    if(guest.count)pointer(out,size_t(guest.count)*sizeof(u32),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto pool=static_cast<VkCommandPool>(vulkan_object(guest.pool,"Vulkan command pool"));
+                    VkCommandBufferAllocateInfo info{static_cast<VkStructureType>(guest.type),nullptr,pool,
+                                                       static_cast<VkCommandBufferLevel>(guest.level),guest.count};
+                    std::vector<VkCommandBuffer> buffers(guest.count);
+                    VkResult result=reinterpret_cast<PFN_vkAllocateCommandBuffers>(fn)(device,&info,buffers.data());
+                    if(result==VK_SUCCESS)
+                        for(u32 i=0;i<guest.count;i++)write<u32>(out+4*i,object_token(buffers[i],"Vulkan command buffer"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkFenceCreate:{
+                    struct GuestFenceInfo {u32 type,next,flags;};
+                    GuestFenceInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    VkFenceCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags};
+                    VkFence fence=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateFence>(fn)(device,&info,nullptr,&fence);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(fence,"Vulkan fence"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkFenceDestroy:
+                    destroy_vulkan_device_object<VkFence,PFN_vkDestroyFence>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan fence");
+                    break;
+                case ServiceAdapter::VkFenceStatus:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto fence=static_cast<VkFence>(vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan fence"));
+                    r[0]=static_cast<u32>(reinterpret_cast<PFN_vkGetFenceStatus>(fn)(device,fence));break;
+                }
+                case ServiceAdapter::VkFenceReset:case ServiceAdapter::VkFenceWait:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const u32 count=r[1],handles=r[2];
+                    if(count)pointer(handles,size_t(count)*sizeof(u64),false);
+                    std::vector<VkFence> fences;
+                    fences.reserve(count);
+                    for(u32 i=0;i<count;i++)
+                        fences.push_back(static_cast<VkFence>(vulkan_object(read<u64>(handles+8*i),"Vulkan fence")));
+                    VkResult result=binding.adapter==ServiceAdapter::VkFenceWait?
+                        reinterpret_cast<PFN_vkWaitForFences>(fn)(device,count,fences.data(),r[3],read<u64>(r[13])):
+                        reinterpret_cast<PFN_vkResetFences>(fn)(device,count,fences.data());
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkRenderPassCreate:
+                    r[0]=create_vulkan_render_pass(fn,r[0],r[1],r[3]);
+                    break;
+                case ServiceAdapter::VkShaderModuleCreate:{
+                    struct GuestShaderInfo {u32 type,next,flags,code_size,code;};
+                    GuestShaderInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto* code=static_cast<const u32*>(pointer(guest.code,guest.code_size,false));
+                    VkShaderModuleCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,
+                                                  guest.code_size,code};
+                    VkShaderModule shader=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateShaderModule>(fn)(device,&info,nullptr,&shader);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(shader,"Vulkan shader module"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkShaderModuleDestroy:
+                    destroy_vulkan_device_object<VkShaderModule,PFN_vkDestroyShaderModule>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan shader module");
+                    break;
+                case ServiceAdapter::VkSurfaceCreate:{
+                    struct GuestSurfaceInfo {u32 type,next,flags,window;};
+                    GuestSurfaceInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto instance=static_cast<VkInstance>(native_object(r[0],"Vulkan instance"));
+                    auto* window=guest.window?native_object(guest.window,"native window"):nullptr;
+                    VkViSurfaceCreateInfoNN info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,window};
+                    VkSurfaceKHR surface=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateViSurfaceNN>(fn)(instance,&info,nullptr,&surface);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(surface,"Vulkan surface"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkSurfaceSupport:case ServiceAdapter::VkSurfaceCapabilities:{
+                    auto physical=static_cast<VkPhysicalDevice>(native_object(r[0],"Vulkan physical device"));
+                    const u64 token=u64(r[2])|(u64(r[3])<<32);
+                    auto surface=static_cast<VkSurfaceKHR>(vulkan_object(token,"Vulkan surface"));
+                    u32 out=read<u32>(r[13]);
+                    if(binding.adapter==ServiceAdapter::VkSurfaceSupport){
+                        auto* supported=static_cast<VkBool32*>(pointer(out,sizeof(VkBool32),true));
+                        r[0]=static_cast<u32>(reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(fn)(
+                                                       physical,r[1],surface,supported));
+                    }else{
+                        static_assert(sizeof(VkSurfaceCapabilitiesKHR)==52 && alignof(VkSurfaceCapabilitiesKHR)==4);
+                        auto* caps=static_cast<VkSurfaceCapabilitiesKHR*>(pointer(out,sizeof(VkSurfaceCapabilitiesKHR),true));
+                        r[0]=static_cast<u32>(reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(fn)(physical,surface,caps));
+                    }
+                    break;
+                }
+                case ServiceAdapter::VkSurfaceFormats:case ServiceAdapter::VkSurfacePresentModes:{
+                    auto physical=static_cast<VkPhysicalDevice>(native_object(r[0],"Vulkan physical device"));
+                    const u64 token=u64(r[2])|(u64(r[3])<<32);
+                    auto surface=static_cast<VkSurfaceKHR>(vulkan_object(token,"Vulkan surface"));
+                    u32 count_out=read<u32>(r[13]),values_out=read<u32>(r[13]+4);
+                    pointer(count_out,4,true);
+                    u32 count=values_out?read<u32>(count_out):0;
+                    VkResult result;
+                    if(binding.adapter==ServiceAdapter::VkSurfaceFormats){
+                        static_assert(sizeof(VkSurfaceFormatKHR)==8 && alignof(VkSurfaceFormatKHR)==4);
+                        auto* values=values_out?static_cast<VkSurfaceFormatKHR*>(
+                            pointer(values_out,size_t(count)*sizeof(VkSurfaceFormatKHR),true)):nullptr;
+                        result=reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(fn)(physical,surface,&count,values);
+                    }else{
+                        static_assert(sizeof(VkPresentModeKHR)==4);
+                        auto* values=values_out?static_cast<VkPresentModeKHR*>(
+                            pointer(values_out,size_t(count)*sizeof(VkPresentModeKHR),true)):nullptr;
+                        result=reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(fn)(physical,surface,&count,values);
+                    }
+                    if(result>=0)write<u32>(count_out,count);
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkSemaphoreCreate:{
+                    struct GuestSemaphoreInfo {u32 type,next,flags;};
+                    GuestSemaphoreInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    VkSemaphoreCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags};
+                    VkSemaphore semaphore=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateSemaphore>(fn)(device,&info,nullptr,&semaphore);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(semaphore,"Vulkan semaphore"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkSwapchainCreate:
+                    r[0]=create_vulkan_swapchain(fn,r[0],r[1],r[3]);
+                    break;
+                case ServiceAdapter::VkSwapchainAcquire:{
+                    // AAPCS32: VkSwapchainKHR occupies r2/r3; all following
+                    // 64-bit handles and the final result pointer are stacked.
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto swapchain=static_cast<VkSwapchainKHR>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan swapchain"));
+                    const u32 stack=r[13],out=read<u32>(stack+24);
+                    pointer(out,sizeof(u32),true);
+                    const u64 timeout=read<u64>(stack);
+                    const auto semaphore=static_cast<VkSemaphore>(
+                        vulkan_object(read<u64>(stack+8),"Vulkan semaphore"));
+                    const auto fence=static_cast<VkFence>(
+                        vulkan_object(read<u64>(stack+16),"Vulkan fence"));
+                    u32 index=0;
+                    VkResult result=reinterpret_cast<PFN_vkAcquireNextImageKHR>(fn)(
+                        device,swapchain,timeout,semaphore,fence,&index);
+                    if(result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)write<u32>(out,index);
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkSwapchainPresent:{
+                    struct GuestPresentInfo {
+                        u32 type,next,wait_count,wait_semaphores,swap_count,swapchains,indices,results;
+                    };
+                    auto guest=read<GuestPresentInfo>(r[1]);
+                    if(guest.next)throw std::runtime_error("ARM32 swapchain presentation has unsupported pNext");
+                    if(guest.wait_count>256 || guest.swap_count>64)
+                        throw std::runtime_error("ARM32 swapchain presentation batch exceeds limit");
+                    std::vector<VkSemaphore> waits;
+                    std::vector<VkSwapchainKHR> swaps;
+                    std::vector<u32> indices;
+                    std::vector<VkResult> results;
+                    waits.reserve(guest.wait_count);
+                    swaps.reserve(guest.swap_count);
+                    indices.reserve(guest.swap_count);
+                    results.resize(guest.results?guest.swap_count:0,VK_SUCCESS);
+                    for(u32 i=0;i<guest.wait_count;i++)
+                        waits.push_back(static_cast<VkSemaphore>(vulkan_object(
+                            read<u64>(guest.wait_semaphores+size_t(i)*sizeof(u64)),
+                            "Vulkan semaphore")));
+                    for(u32 i=0;i<guest.swap_count;i++){
+                        swaps.push_back(static_cast<VkSwapchainKHR>(vulkan_object(
+                            read<u64>(guest.swapchains+size_t(i)*sizeof(u64)),
+                            "Vulkan swapchain")));
+                        indices.push_back(read<u32>(guest.indices+size_t(i)*sizeof(u32)));
+                    }
+                    if(guest.swap_count && guest.results)
+                        pointer(guest.results,guest.swap_count*sizeof(u32),true);
+                    VkPresentInfoKHR info{
+                        static_cast<VkStructureType>(guest.type),nullptr,
+                        guest.wait_count,waits.data(),guest.swap_count,swaps.data(),indices.data(),
+                        results.empty()?nullptr:results.data()
+                    };
+                    auto queue=static_cast<VkQueue>(native_object(r[0],"Vulkan queue"));
+                    VkResult status=reinterpret_cast<PFN_vkQueuePresentKHR>(fn)(queue,&info);
+                    for(u32 i=0;i<results.size();i++)
+                        write<u32>(guest.results+size_t(i)*sizeof(u32),static_cast<u32>(results[i]));
+                    r[0]=static_cast<u32>(status);
+                    break;
+                }
+                case ServiceAdapter::VkSwapchainDestroy:{
+                    destroy_vulkan_device_object<VkSwapchainKHR,PFN_vkDestroySwapchainKHR>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan swapchain");
+                    break;
+                }
+                case ServiceAdapter::VkSwapchainImages:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const u64 token=u64(r[2])|(u64(r[3])<<32);
+                    auto swapchain=static_cast<VkSwapchainKHR>(vulkan_object(token,"Vulkan swapchain"));
+                    const u32 count_out=read<u32>(r[13]),images_out=read<u32>(r[13]+4);
+                    pointer(count_out,4,true);
+                    const u32 capacity=images_out?read<u32>(count_out):0;
+                    if(capacity)pointer(images_out,size_t(capacity)*sizeof(u64),true);
+                    std::vector<VkImage> images(images_out?std::max(1u,capacity):0);
+                    u32 count=capacity;
+                    VkResult result=reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(fn)(device,swapchain,&count,images_out?images.data():nullptr);
+                    if(result>=0){
+                        if(images_out){
+                            if(count>capacity)throw std::runtime_error("host Vulkan image count exceeds ARM32 capacity");
+                            for(u32 i=0;i<count;i++)write<u64>(images_out+8*i,object_token(images[i],"Vulkan image"));
+                        }
+                        write<u32>(count_out,count);
+                    }
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkSamplerCreate:{
+                    // From flags onward, the native and guest structs have the same scalar fields.
+                    constexpr size_t guest_flags_offset=8,guest_size=72;
+                    constexpr size_t native_flags_offset=offsetof(VkSamplerCreateInfo,flags);
+                    static_assert(native_flags_offset==16 && sizeof(VkSamplerCreateInfo)==80);
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto* source=static_cast<const uint8_t*>(pointer(r[1],guest_size,false));
+                    VkSamplerCreateInfo info{};
+                    info.sType=static_cast<VkStructureType>(read<u32>(r[1]));
+                    memcpy(reinterpret_cast<uint8_t*>(&info)+native_flags_offset,source+guest_flags_offset,
+                           guest_size-guest_flags_offset);
+                    VkSampler sampler=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateSampler>(fn)(device,&info,nullptr,&sampler);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(sampler,"Vulkan sampler"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkDescriptorLayoutCreate:
+                    r[0]=create_vulkan_descriptor_layout(fn,r[0],r[1],r[3]);
+                    break;
+                case ServiceAdapter::VkImageViewCreate:{
+                    struct GuestViewInfo {
+                        u32 type,next,flags;
+                        alignas(8) u64 image;
+                        u32 view_type,format;
+                        VkComponentMapping components;
+                        VkImageSubresourceRange range;
+                    };
+                    static_assert(sizeof(GuestViewInfo)==72 && offsetof(GuestViewInfo,image)==16 &&
+                                  offsetof(GuestViewInfo,range)==48);
+                    GuestViewInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto image=static_cast<VkImage>(vulkan_object(guest.image,"Vulkan image"));
+                    VkImageViewCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,image,
+                                              static_cast<VkImageViewType>(guest.view_type),static_cast<VkFormat>(guest.format),
+                                              guest.components,guest.range};
+                    VkImageView view=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateImageView>(fn)(device,&info,nullptr,&view);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(view,"Vulkan image view"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkImageViewDestroy:
+                    destroy_vulkan_device_object<VkImageView,PFN_vkDestroyImageView>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan image view");
+                    break;
+                case ServiceAdapter::VkFramebufferCreate:{
+                    struct GuestFramebufferInfo {
+                        u32 type,next,flags;
+                        alignas(8) u64 pass;
+                        u32 attachment_count,attachments,width,height,layers;
+                    };
+                    static_assert(offsetof(GuestFramebufferInfo,pass)==16 && offsetof(GuestFramebufferInfo,attachments)==28);
+                    GuestFramebufferInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto pass=static_cast<VkRenderPass>(vulkan_object(guest.pass,"Vulkan render pass"));
+                    if(guest.attachment_count)pointer(guest.attachments,size_t(guest.attachment_count)*sizeof(u64),false);
+                    std::vector<VkImageView> attachments;
+                    attachments.reserve(guest.attachment_count);
+                    for(u32 i=0;i<guest.attachment_count;i++)
+                        attachments.push_back(static_cast<VkImageView>(vulkan_object(read<u64>(guest.attachments+8*i),"Vulkan image view")));
+                    VkFramebufferCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,pass,
+                                                 guest.attachment_count,attachments.data(),guest.width,guest.height,guest.layers};
+                    VkFramebuffer framebuffer=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateFramebuffer>(fn)(device,&info,nullptr,&framebuffer);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(framebuffer,"Vulkan framebuffer"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkBufferCreate:{
+                    struct GuestBufferInfo {
+                        u32 type,next,flags;
+                        alignas(8) u64 size;
+                        u32 usage,sharing,family_count,families;
+                    };
+                    static_assert(sizeof(GuestBufferInfo)==40 && offsetof(GuestBufferInfo,size)==16);
+                    GuestBufferInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const bool concurrent=guest.sharing==VK_SHARING_MODE_CONCURRENT;
+                    auto* families=concurrent && guest.family_count?static_cast<const u32*>(
+                        pointer(guest.families,size_t(guest.family_count)*sizeof(u32),false)):nullptr;
+                    VkBufferCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,guest.size,guest.usage,
+                                            static_cast<VkSharingMode>(guest.sharing),concurrent?guest.family_count:0,families};
+                    VkBuffer buffer=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateBuffer>(fn)(device,&info,nullptr,&buffer);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(buffer,"Vulkan buffer"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkBufferRequirements:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto buffer=static_cast<VkBuffer>(vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan buffer"));
+                    const u32 out=read<u32>(r[13]);
+                    pointer(out,20,true);
+                    VkMemoryRequirements requirements{};
+                    reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(fn)(device,buffer,&requirements);
+                    write<u64>(out,requirements.size);
+                    write<u64>(out+8,requirements.alignment);
+                    write<u32>(out+16,requirements.memoryTypeBits);
+                    break;
+                }
+                case ServiceAdapter::VkMemoryAllocate:{
+                    struct GuestMemoryInfo {u32 type,next;u64 size;u32 memory_type;};
+                    static_assert(sizeof(GuestMemoryInfo)==24 && offsetof(GuestMemoryInfo,size)==8);
+                    GuestMemoryInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    VkMemoryAllocateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.size,guest.memory_type};
+                    VkDeviceMemory memory=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkAllocateMemory>(fn)(device,&info,nullptr,&memory);
+                    if(result==VK_SUCCESS){
+                        u32 token=object_token(memory,"Vulkan memory");
+                        std::lock_guard<GuestMemoryMutex> lock(memory_mutex);
+                        vulkan_memory.emplace(token,VulkanMemory{guest.size});
+                        write<u64>(out,token);
+                    }
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkBufferBind:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto buffer=static_cast<VkBuffer>(vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan buffer"));
+                    auto memory=static_cast<VkDeviceMemory>(vulkan_object(read<u64>(r[13]),"Vulkan memory"));
+                    const u64 offset=read<u64>(r[13]+8);
+                    r[0]=static_cast<u32>(reinterpret_cast<PFN_vkBindBufferMemory>(fn)(device,buffer,memory,offset));
+                    break;
+                }
+                case ServiceAdapter::VkMemoryMap:{
+                    const u32 stack=regs()[13];
+                    r[0]=map_vulkan_memory(fn,r[0],u64(r[2])|(u64(r[3])<<32),read<u64>(stack),
+                                             read<u64>(stack+8),read<u32>(stack+16),read<u32>(stack+20));
+                    break;
+                }
+                case ServiceAdapter::VkMemoryUnmap:case ServiceAdapter::VkMemoryFree:{
+                    const u64 token=u64(r[2])|(u64(r[3])<<32);
+                    if(!token)break;
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto memory=static_cast<VkDeviceMemory>(vulkan_object(token,"Vulkan memory"));
+                    const bool freeing=binding.adapter==ServiceAdapter::VkMemoryFree;
+                    {
+                        std::lock_guard<GuestMemoryMutex> lock(memory_mutex);
+                        auto allocation=vulkan_memory.find(static_cast<u32>(token));
+                        if(allocation==vulkan_memory.end())throw std::runtime_error("unknown ARM32 Vulkan memory allocation");
+                        if(allocation->second.mapped_address)regions.erase(allocation->second.mapped_address);
+                        if(freeing)vulkan_memory.erase(allocation);
+                        else allocation->second.mapped_address=0;
+                    }
+                    if(freeing){
+                        reinterpret_cast<PFN_vkFreeMemory>(fn)(device,memory,nullptr);
+                        std::lock_guard<ObjectMutex> lock(object_mutex);
+                        forget_native_object(static_cast<u32>(token));
+                    }else reinterpret_cast<PFN_vkUnmapMemory>(fn)(device,memory);
+                    break;
+                }
+                case ServiceAdapter::VkPipelineLayoutCreate:{
+                    struct GuestPipelineLayoutInfo {u32 type,next,flags,set_count,sets,range_count,ranges;};
+                    GuestPipelineLayoutInfo guest;
+                    memcpy(&guest,pointer(r[1],sizeof(guest),false),sizeof(guest));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    if(guest.set_count)pointer(guest.sets,size_t(guest.set_count)*sizeof(u64),false);
+                    std::vector<VkDescriptorSetLayout> sets;
+                    sets.reserve(guest.set_count);
+                    for(u32 i=0;i<guest.set_count;i++)
+                        sets.push_back(static_cast<VkDescriptorSetLayout>(
+                            vulkan_object(read<u64>(guest.sets+8*i),"Vulkan descriptor set layout")));
+                    static_assert(sizeof(VkPushConstantRange)==12 && alignof(VkPushConstantRange)==4);
+                    auto* ranges=guest.range_count?static_cast<const VkPushConstantRange*>(
+                        pointer(guest.ranges,size_t(guest.range_count)*sizeof(VkPushConstantRange),false)):nullptr;
+                    VkPipelineLayoutCreateInfo info{static_cast<VkStructureType>(guest.type),nullptr,guest.flags,
+                                                    guest.set_count,sets.data(),guest.range_count,ranges};
+                    VkPipelineLayout layout=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreatePipelineLayout>(fn)(device,&info,nullptr,&layout);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(layout,"Vulkan pipeline layout"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkCmdBeginRenderPass:{
+                    struct GuestRenderPassBeginInfo {
+                        u32 type,next;
+                        alignas(8) u64 pass,framebuffer;
+                        VkRect2D area;
+                        u32 clear_count,clear_values;
+                    };
+                    static_assert(sizeof(GuestRenderPassBeginInfo)==48 &&
+                                  offsetof(GuestRenderPassBeginInfo,pass)==8 &&
+                                  offsetof(GuestRenderPassBeginInfo,area)==24);
+                    auto guest=read<GuestRenderPassBeginInfo>(r[1]);
+                    if(guest.type!=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO || guest.next)
+                        throw std::runtime_error("ARM32 Vulkan render-pass begin has unsupported sType or pNext");
+                    if(guest.clear_count>256)
+                        throw std::runtime_error("ARM32 render-pass clear value count exceeds limit");
+                    std::vector<VkClearValue> clears;
+                    if(guest.clear_count){
+                        auto* first=static_cast<const VkClearValue*>(pointer(
+                            guest.clear_values,size_t(guest.clear_count)*sizeof(VkClearValue),false));
+                        clears.assign(first,first+guest.clear_count);
+                    }
+                    VkRenderPassBeginInfo info{
+                        VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,
+                        static_cast<VkRenderPass>(vulkan_object(guest.pass,"Vulkan render pass")),
+                        static_cast<VkFramebuffer>(vulkan_object(guest.framebuffer,"Vulkan framebuffer")),
+                        guest.area,guest.clear_count,clears.data()
+                    };
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdBeginRenderPass>(fn)(
+                        command,&info,static_cast<VkSubpassContents>(r[2]));
+                    break;
+                }
+                case ServiceAdapter::VkCmdNextSubpass:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdNextSubpass>(fn)(
+                        command,static_cast<VkSubpassContents>(r[1]));
+                    break;
+                }
+                case ServiceAdapter::VkCmdEndRenderPass:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdEndRenderPass>(fn)(command);
+                    break;
+                }
+                case ServiceAdapter::VkCmdCopyBuffer:{
+                    // AAPCS32: the first 64-bit buffer skips r1, uses r2/r3;
+                    // subsequent handles and arguments are on the stack.
+                    static_assert(sizeof(VkBufferCopy)==24);
+                    const u32 stack=r[13],count=read<u32>(stack+8);
+                    if(count>65536)throw std::runtime_error("ARM32 Vulkan buffer copy count exceeds limit");
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto src=static_cast<VkBuffer>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan buffer"));
+                    auto dst=static_cast<VkBuffer>(vulkan_object(
+                        read<u64>(stack),"Vulkan buffer"));
+                    const u32 addr=read<u32>(stack+12);
+                    const auto* regions=count?static_cast<const VkBufferCopy*>(
+                        pointer(addr,size_t(count)*sizeof(VkBufferCopy),false)):nullptr;
+                    reinterpret_cast<PFN_vkCmdCopyBuffer>(fn)(
+                        command,src,dst,count,regions);
+                    break;
+                }
+                case ServiceAdapter::VkCmdCopyBufferToImage:{
+                    static_assert(sizeof(VkBufferImageCopy)==56);
+                    const u32 stack=r[13],count=read<u32>(stack+12);
+                    if(count>65536)throw std::runtime_error("ARM32 Vulkan buffer-to-image region count exceeds limit");
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto src=static_cast<VkBuffer>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan buffer"));
+                    auto dst=static_cast<VkImage>(vulkan_object(
+                        read<u64>(stack),"Vulkan image"));
+                    const u32 addr=read<u32>(stack+16);
+                    const auto* regions=count?static_cast<const VkBufferImageCopy*>(
+                        pointer(addr,size_t(count)*sizeof(VkBufferImageCopy),false)):nullptr;
+                    reinterpret_cast<PFN_vkCmdCopyBufferToImage>(fn)(
+                        command,src,dst,static_cast<VkImageLayout>(read<u32>(stack+8)),
+                        count,regions);
+                    break;
+                }
+                case ServiceAdapter::VkCmdCopyImageToBuffer:{
+                    static_assert(sizeof(VkBufferImageCopy)==56);
+                    const u32 stack=r[13],count=read<u32>(stack+16);
+                    if(count>65536)throw std::runtime_error("ARM32 Vulkan image-to-buffer region count exceeds limit");
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto src=static_cast<VkImage>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan image"));
+                    auto dst=static_cast<VkBuffer>(vulkan_object(
+                        read<u64>(stack+8),"Vulkan buffer"));
+                    const u32 addr=read<u32>(stack+20);
+                    const auto* regions=count?static_cast<const VkBufferImageCopy*>(
+                        pointer(addr,size_t(count)*sizeof(VkBufferImageCopy),false)):nullptr;
+                    reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(fn)(
+                        command,src,static_cast<VkImageLayout>(read<u32>(stack)),
+                        dst,count,regions);
+                    break;
+                }
+                case ServiceAdapter::VkCmdCopyImage:
+                case ServiceAdapter::VkCmdBlitImage:{
+                    static_assert(sizeof(VkImageCopy)==68 && sizeof(VkImageBlit)==80);
+                    const u32 stack=r[13],count=read<u32>(stack+20),addr=read<u32>(stack+24);
+                    if(count>65536)throw std::runtime_error("ARM32 Vulkan image copy region count exceeds limit");
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto src=static_cast<VkImage>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan image"));
+                    auto dst=static_cast<VkImage>(vulkan_object(
+                        read<u64>(stack+8),"Vulkan image"));
+                    const auto src_layout=static_cast<VkImageLayout>(read<u32>(stack));
+                    const auto dst_layout=static_cast<VkImageLayout>(read<u32>(stack+16));
+                    if(binding.adapter==ServiceAdapter::VkCmdBlitImage){
+                        const auto* regions=count?static_cast<const VkImageBlit*>(
+                            pointer(addr,size_t(count)*sizeof(VkImageBlit),false)):nullptr;
+                        reinterpret_cast<PFN_vkCmdBlitImage>(fn)(
+                            command,src,src_layout,dst,dst_layout,count,regions,
+                            static_cast<VkFilter>(read<u32>(stack+28)));
+                    }else{
+                        const auto* regions=count?static_cast<const VkImageCopy*>(
+                            pointer(addr,size_t(count)*sizeof(VkImageCopy),false)):nullptr;
+                        reinterpret_cast<PFN_vkCmdCopyImage>(fn)(
+                            command,src,src_layout,dst,dst_layout,count,regions);
+                    }
+                    break;
+                }
+                case ServiceAdapter::VkCmdPipelineBarrier:{
+                    struct GuestMemoryBarrier {u32 type,next,src,dst;};
+                    struct GuestBufferBarrier {
+                        u32 type,next,src,dst,src_family,dst_family;
+                        alignas(8) u64 buffer,offset,size;
+                    };
+                    struct GuestImageBarrier {
+                        u32 type,next,src,dst,old_layout,new_layout,src_family,dst_family;
+                        alignas(8) u64 image;
+                        VkImageSubresourceRange range;
+                    };
+                    static_assert(sizeof(GuestMemoryBarrier)==16);
+                    static_assert(sizeof(GuestBufferBarrier)==48 && offsetof(GuestBufferBarrier,buffer)==24);
+                    static_assert(sizeof(GuestImageBarrier)==64 && offsetof(GuestImageBarrier,image)==32);
+                    const u32 stack=r[13];
+                    const u32 mem_count=read<u32>(stack),mem_addr=read<u32>(stack+4);
+                    const u32 buffer_count=read<u32>(stack+8),buffer_addr=read<u32>(stack+12);
+                    const u32 image_count=read<u32>(stack+16),image_addr=read<u32>(stack+20);
+                    if(mem_count>1024 || buffer_count>1024 || image_count>1024)
+                        throw std::runtime_error("ARM32 Vulkan barrier count exceeds limit");
+                    std::vector<VkMemoryBarrier> memory;
+                    std::vector<VkBufferMemoryBarrier> buffers;
+                    std::vector<VkImageMemoryBarrier> images;
+                    memory.reserve(mem_count);buffers.reserve(buffer_count);images.reserve(image_count);
+                    for(u32 i=0;i<mem_count;i++){
+                        auto g=read<GuestMemoryBarrier>(mem_addr+size_t(i)*sizeof(GuestMemoryBarrier));
+                        if(g.next)throw std::runtime_error("ARM32 memory barrier has unsupported pNext");
+                        memory.push_back({static_cast<VkStructureType>(g.type),nullptr,g.src,g.dst});
+                    }
+                    for(u32 i=0;i<buffer_count;i++){
+                        auto g=read<GuestBufferBarrier>(buffer_addr+size_t(i)*sizeof(GuestBufferBarrier));
+                        if(g.next)throw std::runtime_error("ARM32 buffer barrier has unsupported pNext");
+                        buffers.push_back({static_cast<VkStructureType>(g.type),nullptr,g.src,g.dst,
+                            g.src_family,g.dst_family,static_cast<VkBuffer>(vulkan_object(g.buffer,"Vulkan buffer")),
+                            g.offset,g.size});
+                    }
+                    for(u32 i=0;i<image_count;i++){
+                        auto g=read<GuestImageBarrier>(image_addr+size_t(i)*sizeof(GuestImageBarrier));
+                        if(g.next)throw std::runtime_error("ARM32 image barrier has unsupported pNext");
+                        images.push_back({static_cast<VkStructureType>(g.type),nullptr,g.src,g.dst,
+                            static_cast<VkImageLayout>(g.old_layout),static_cast<VkImageLayout>(g.new_layout),
+                            g.src_family,g.dst_family,static_cast<VkImage>(vulkan_object(g.image,"Vulkan image")),
+                            g.range});
+                    }
+                    auto command=static_cast<VkCommandBuffer>(native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdPipelineBarrier>(fn)(
+                        command,r[1],r[2],r[3],mem_count,memory.data(),
+                        buffer_count,buffers.data(),image_count,images.data());
+                    break;
+                }
+                case ServiceAdapter::VkCmdWriteTimestamp:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto pool=static_cast<VkQueryPool>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan query pool"));
+                    reinterpret_cast<PFN_vkCmdWriteTimestamp>(fn)(
+                        command,static_cast<VkPipelineStageFlagBits>(r[1]),pool,read<u32>(r[13]));
+                    break;
+                }
+                case ServiceAdapter::VkCmdResetQueryPool:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto pool=static_cast<VkQueryPool>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan query pool"));
+                    reinterpret_cast<PFN_vkCmdResetQueryPool>(fn)(
+                        command,pool,read<u32>(r[13]),read<u32>(r[13]+4));
+                    break;
+                }
+                case ServiceAdapter::VkCmdBeginQuery:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto pool=static_cast<VkQueryPool>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan query pool"));
+                    reinterpret_cast<PFN_vkCmdBeginQuery>(fn)(
+                        command,pool,read<u32>(r[13]),read<u32>(r[13]+4));
+                    break;
+                }
+                case ServiceAdapter::VkCmdEndQuery:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto pool=static_cast<VkQueryPool>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan query pool"));
+                    reinterpret_cast<PFN_vkCmdEndQuery>(fn)(command,pool,read<u32>(r[13]));
+                    break;
+                }
+                case ServiceAdapter::VkCmdCopyQueryPoolResults:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto pool=static_cast<VkQueryPool>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan query pool"));
+                    const u32 stack=r[13];
+                    auto buffer=static_cast<VkBuffer>(vulkan_object(
+                        read<u64>(stack+8),"Vulkan buffer"));
+                    reinterpret_cast<PFN_vkCmdCopyQueryPoolResults>(fn)(
+                        command,pool,read<u32>(stack),read<u32>(stack+4),buffer,
+                        read<u64>(stack+16),read<u64>(stack+24),read<u32>(stack+32));
+                    break;
+                }
+                case ServiceAdapter::VkCmdPushConstants:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto layout=static_cast<VkPipelineLayout>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline layout"));
+                    const u32 stack=r[13];
+                    const u32 size=read<u32>(stack+8),value=read<u32>(stack+12);
+                    if(size>256)throw std::runtime_error("ARM32 Vulkan push constants exceed 256 bytes");
+                    reinterpret_cast<PFN_vkCmdPushConstants>(fn)(
+                        command,layout,read<u32>(stack),read<u32>(stack+4),size,
+                        size?pointer(value,size,false):nullptr);
+                    break;
+                }
+                case ServiceAdapter::VkCommandBufferReset:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    r[0]=static_cast<u32>(
+                        reinterpret_cast<PFN_vkResetCommandBuffer>(fn)(command,r[1]));
+                    break;
+                }
+                case ServiceAdapter::VkCommandBufferBegin:{
+                    struct GuestCommandBufferBeginInfo {u32 type,next,flags,inheritance;};
+                    struct GuestCommandBufferInheritanceInfo {
+                        u32 type,next;
+                        alignas(8) u64 pass;
+                        u32 subpass;
+                        alignas(8) u64 framebuffer;
+                        u32 occlusion,query_flags,statistics;
+                    };
+                    static_assert(sizeof(GuestCommandBufferInheritanceInfo)==48);
+                    auto g=read<GuestCommandBufferBeginInfo>(r[1]);
+                    if(g.next)throw std::runtime_error("ARM32 command buffer begin has unsupported pNext");
+                    VkCommandBufferInheritanceInfo inheritance{};
+                    if(g.inheritance){
+                        auto h=read<GuestCommandBufferInheritanceInfo>(g.inheritance);
+                        if(h.next)throw std::runtime_error("ARM32 command buffer inheritance has unsupported pNext");
+                        inheritance.sType=static_cast<VkStructureType>(h.type);
+                        inheritance.renderPass=h.pass?static_cast<VkRenderPass>(
+                            vulkan_object(h.pass,"Vulkan render pass")):VK_NULL_HANDLE;
+                        inheritance.subpass=h.subpass;
+                        inheritance.framebuffer=h.framebuffer?static_cast<VkFramebuffer>(
+                            vulkan_object(h.framebuffer,"Vulkan framebuffer")):VK_NULL_HANDLE;
+                        inheritance.occlusionQueryEnable=h.occlusion;
+                        inheritance.queryFlags=h.query_flags;
+                        inheritance.pipelineStatistics=h.statistics;
+                    }
+                    VkCommandBufferBeginInfo info{
+                        static_cast<VkStructureType>(g.type),nullptr,g.flags,
+                        g.inheritance?&inheritance:nullptr
+                    };
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    r[0]=static_cast<u32>(
+                        reinterpret_cast<PFN_vkBeginCommandBuffer>(fn)(command,&info));
+                    break;
+                }
+                case ServiceAdapter::VkCommandBufferEnd:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    r[0]=static_cast<u32>(reinterpret_cast<PFN_vkEndCommandBuffer>(fn)(command));
+                    break;
+                }
+                case ServiceAdapter::VkCmdBindDescriptorSets:{
+                    // AAPCS32 aligns the 64-bit pipeline layout in r2/r3.
+                    // The set range, handle array and dynamic offsets follow
+                    // on the guest stack (with four-byte pointers).
+                    const u32 stack=r[13],first=read<u32>(stack),
+                              count=read<u32>(stack+4),sets_addr=read<u32>(stack+8),
+                              dynamic_count=read<u32>(stack+12),
+                              dynamic_addr=read<u32>(stack+16);
+                    if(count>4096 || dynamic_count>4096)
+                        throw std::runtime_error("ARM32 Vulkan bound descriptor count exceeds limit");
+                    std::vector<VkDescriptorSet> sets;
+                    std::vector<u32> offsets;
+                    sets.reserve(count);
+                    offsets.reserve(dynamic_count);
+                    for(u32 i=0;i<count;i++)
+                        sets.push_back(static_cast<VkDescriptorSet>(
+                            vulkan_object(read<u64>(sets_addr+size_t(i)*sizeof(u64)),
+                                          "Vulkan descriptor set")));
+                    for(u32 i=0;i<dynamic_count;i++)
+                        offsets.push_back(read<u32>(dynamic_addr+size_t(i)*sizeof(u32)));
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto layout=static_cast<VkPipelineLayout>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline layout"));
+                    reinterpret_cast<PFN_vkCmdBindDescriptorSets>(fn)(
+                        command,static_cast<VkPipelineBindPoint>(r[1]),layout,
+                        first,count,sets.data(),dynamic_count,offsets.data());
+                    break;
+                }
+                case ServiceAdapter::VkCmdBindVertexBuffers:{
+                    if(r[2]>256)
+                        throw std::runtime_error("ARM32 Vulkan vertex buffer count exceeds limit");
+                    std::vector<VkBuffer> buffers;
+                    std::vector<VkDeviceSize> offsets;
+                    buffers.reserve(r[2]);
+                    offsets.reserve(r[2]);
+                    const u32 offsets_addr=read<u32>(r[13]);
+                    for(u32 i=0;i<r[2];i++){
+                        buffers.push_back(static_cast<VkBuffer>(
+                            vulkan_object(read<u64>(r[3]+size_t(i)*sizeof(u64)),
+                                          "Vulkan buffer")));
+                        offsets.push_back(read<u64>(
+                            offsets_addr+size_t(i)*sizeof(VkDeviceSize)));
+                    }
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdBindVertexBuffers>(fn)(
+                        command,r[1],r[2],buffers.data(),offsets.data());
+                    break;
+                }
+                case ServiceAdapter::VkCmdBindIndexBuffer:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto buffer=static_cast<VkBuffer>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan buffer"));
+                    reinterpret_cast<PFN_vkCmdBindIndexBuffer>(fn)(
+                        command,buffer,read<u64>(r[13]),
+                        static_cast<VkIndexType>(read<u32>(r[13]+8)));
+                    break;
+                }
+                case ServiceAdapter::VkCmdDraw:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdDraw>(fn)(
+                        command,r[1],r[2],r[3],read<u32>(r[13]));
+                    break;
+                }
+                case ServiceAdapter::VkCmdDrawIndexed:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdDrawIndexed>(fn)(
+                        command,r[1],r[2],r[3],
+                        static_cast<int32_t>(read<u32>(r[13])),read<u32>(r[13]+4));
+                    break;
+                }
+                case ServiceAdapter::VkCmdDispatch:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    reinterpret_cast<PFN_vkCmdDispatch>(fn)(
+                        command,r[1],r[2],r[3]);
+                    break;
+                }
+                case ServiceAdapter::VkCmdBindPipeline:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    auto pipeline=static_cast<VkPipeline>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline"));
+                    reinterpret_cast<PFN_vkCmdBindPipeline>(fn)(
+                        command,static_cast<VkPipelineBindPoint>(r[1]),pipeline);
+                    break;
+                }
+                case ServiceAdapter::VkCmdSetViewport:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    if(r[2]>16)throw std::runtime_error("ARM32 viewport count exceeds limit");
+                    auto* viewports=r[2]?static_cast<const VkViewport*>(
+                        pointer(r[3],size_t(r[2])*sizeof(VkViewport),false)):nullptr;
+                    reinterpret_cast<PFN_vkCmdSetViewport>(fn)(command,r[1],r[2],viewports);
+                    break;
+                }
+                case ServiceAdapter::VkCmdSetScissor:{
+                    auto command=static_cast<VkCommandBuffer>(
+                        native_object(r[0],"Vulkan command buffer"));
+                    if(r[2]>16)throw std::runtime_error("ARM32 scissor count exceeds limit");
+                    auto* scissors=r[2]?static_cast<const VkRect2D*>(
+                        pointer(r[3],size_t(r[2])*sizeof(VkRect2D),false)):nullptr;
+                    reinterpret_cast<PFN_vkCmdSetScissor>(fn)(command,r[1],r[2],scissors);
+                    break;
+                }
+                case ServiceAdapter::VkPipelineCacheMerge:{
+                    // AAPCS32 aligns the first 64-bit handle to r2/r3; the
+                    // count and pointer therefore follow on the guest stack.
+                    const u32 count=read<u32>(r[13]),sources=read<u32>(r[13]+4);
+                    if(count>4096)throw std::runtime_error("ARM32 Vulkan cache merge count exceeds 4096");
+                    std::vector<VkPipelineCache> caches;
+                    caches.reserve(count);
+                    for(u32 i=0;i<count;i++)
+                        caches.push_back(static_cast<VkPipelineCache>(
+                            vulkan_object(read<u64>(sources+size_t(i)*sizeof(u64)),
+                                          "Vulkan pipeline cache")));
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto destination=static_cast<VkPipelineCache>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline cache"));
+                    r[0]=static_cast<u32>(
+                        reinterpret_cast<PFN_vkMergePipelineCaches>(fn)(
+                            device,destination,count,caches.data()));
+                    break;
+                }
+                case ServiceAdapter::VkPipelineCacheCreate:{
+                    struct GuestPipelineCacheInfo {u32 type,next,flags,data_size,data;};
+                    static_assert(sizeof(GuestPipelineCacheInfo)==20);
+                    auto g=read<GuestPipelineCacheInfo>(r[1]);
+                    if(g.next)throw std::runtime_error("ARM32 Vulkan pipeline cache has unsupported pNext");
+                    if(r[2])throw std::runtime_error("ARM32 Vulkan cache allocation callbacks require a bridge");
+                    if(g.data_size>16*1024*1024)
+                        throw std::runtime_error("ARM32 Vulkan pipeline cache initial data exceeds limit");
+                    VkPipelineCacheCreateInfo info{
+                        static_cast<VkStructureType>(g.type),nullptr,g.flags,g.data_size,
+                        g.data_size?pointer(g.data,g.data_size,false):nullptr
+                    };
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    VkPipelineCache cache=VK_NULL_HANDLE;
+                    auto result=reinterpret_cast<PFN_vkCreatePipelineCache>(fn)(
+                        device,&info,nullptr,&cache);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(cache,"Vulkan pipeline cache"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkPipelineCacheDestroy:{
+                    destroy_vulkan_device_object<VkPipelineCache,PFN_vkDestroyPipelineCache>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline cache");
+                    break;
+                }
+                case ServiceAdapter::VkPipelineCacheData:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto cache=static_cast<VkPipelineCache>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline cache"));
+                    const u32 stack=r[13],size_addr=read<u32>(stack),data_addr=read<u32>(stack+4);
+                    pointer(size_addr,sizeof(u32),true);
+                    const u32 capacity=data_addr?read<u32>(size_addr):0;
+                    if(capacity>16*1024*1024)
+                        throw std::runtime_error("ARM32 Vulkan cache data buffer exceeds limit");
+                    size_t size=capacity;
+                    auto* data=data_addr?pointer(data_addr,capacity,true):nullptr;
+                    auto result=reinterpret_cast<PFN_vkGetPipelineCacheData>(fn)(
+                        device,cache,&size,data);
+                    if(size>UINT32_MAX)
+                        throw std::runtime_error("ARM32 Vulkan cache size exceeds guest size_t");
+                    write<u32>(size_addr,static_cast<u32>(size));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkQueueSubmit:{
+                    struct GuestSubmitInfo {
+                        u32 type,next,wait_count,wait_semaphores,wait_stages,
+                            command_count,commands,signal_count,signal_semaphores;
+                    };
+                    static_assert(sizeof(GuestSubmitInfo)==36);
+                    struct SubmitStorage {
+                        VkSubmitInfo info{};
+                        std::vector<VkSemaphore> waits,signals;
+                        std::vector<VkPipelineStageFlags> stages;
+                        std::vector<VkCommandBuffer> commands;
+                    };
+                    if(r[1]>256)throw std::runtime_error("ARM32 Vulkan submission count exceeds limit");
+                    auto queue=static_cast<VkQueue>(native_object(r[0],"Vulkan queue"));
+                    std::vector<SubmitStorage> storage(r[1]);
+                    std::vector<VkSubmitInfo> infos(r[1]);
+                    for(u32 i=0;i<r[1];i++){
+                        auto g=read<GuestSubmitInfo>(r[2]+size_t(i)*sizeof(GuestSubmitInfo));
+                        if(g.next)throw std::runtime_error("ARM32 Vulkan submission has unsupported pNext");
+                        if(g.wait_count>4096 || g.command_count>4096 || g.signal_count>4096)
+                            throw std::runtime_error("ARM32 Vulkan submission component exceeds limit");
+                        auto& st=storage[i];
+                        st.waits.reserve(g.wait_count);
+                        st.stages.reserve(g.wait_count);
+                        st.commands.reserve(g.command_count);
+                        st.signals.reserve(g.signal_count);
+                        for(u32 j=0;j<g.wait_count;j++){
+                            st.waits.push_back(static_cast<VkSemaphore>(
+                                vulkan_object(read<u64>(g.wait_semaphores+size_t(j)*8),"Vulkan semaphore")));
+                            st.stages.push_back(read<u32>(g.wait_stages+size_t(j)*4));
+                        }
+                        for(u32 j=0;j<g.command_count;j++)
+                            st.commands.push_back(static_cast<VkCommandBuffer>(
+                                native_object(read<u32>(g.commands+size_t(j)*4),"Vulkan command buffer")));
+                        for(u32 j=0;j<g.signal_count;j++)
+                            st.signals.push_back(static_cast<VkSemaphore>(
+                                vulkan_object(read<u64>(g.signal_semaphores+size_t(j)*8),"Vulkan semaphore")));
+                        st.info={static_cast<VkStructureType>(g.type),nullptr,
+                                 g.wait_count,st.waits.data(),st.stages.data(),
+                                 g.command_count,st.commands.data(),
+                                 g.signal_count,st.signals.data()};
+                        infos[i]=st.info;
+                    }
+                    auto fence=static_cast<VkFence>(
+                        vulkan_object(read<u64>(r[13]),"Vulkan fence"));
+                    r[0]=static_cast<u32>(
+                        reinterpret_cast<PFN_vkQueueSubmit>(fn)(queue,r[1],infos.data(),fence));
+                    break;
+                }
+                case ServiceAdapter::VkQueueWaitIdle:{
+                    auto queue=static_cast<VkQueue>(native_object(r[0],"Vulkan queue"));
+                    r[0]=static_cast<u32>(reinterpret_cast<PFN_vkQueueWaitIdle>(fn)(queue));
+                    break;
+                }
+                case ServiceAdapter::VkDeviceWaitIdle:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    r[0]=static_cast<u32>(reinterpret_cast<PFN_vkDeviceWaitIdle>(fn)(device));
+                    break;
+                }
+                case ServiceAdapter::VkMappedRangesSync:{
+                    struct GuestMappedRange {
+                        u32 type,next;
+                        alignas(8) u64 memory,offset,size;
+                    };
+                    static_assert(sizeof(GuestMappedRange)==32);
+                    if(r[1]>1024)throw std::runtime_error("ARM32 Vulkan mapped range count exceeds limit");
+                    std::vector<VkMappedMemoryRange> ranges;
+                    ranges.reserve(r[1]);
+                    for(u32 i=0;i<r[1];i++){
+                        auto g=read<GuestMappedRange>(r[2]+size_t(i)*sizeof(GuestMappedRange));
+                        if(g.next)throw std::runtime_error("ARM32 mapped range has unsupported pNext");
+                        ranges.push_back({static_cast<VkStructureType>(g.type),nullptr,
+                            static_cast<VkDeviceMemory>(vulkan_object(g.memory,"Vulkan memory")),
+                            g.offset,g.size});
+                    }
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    using Fn=VkResult(*)(VkDevice,u32,const VkMappedMemoryRange*);
+                    r[0]=static_cast<u32>(
+                        reinterpret_cast<Fn>(fn)(device,r[1],ranges.data()));
+                    break;
+                }
+                case ServiceAdapter::VkImageSubresourceLayout:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto image=static_cast<VkImage>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan image"));
+                    const u32 stack=r[13],subresource=read<u32>(stack),output=read<u32>(stack+4);
+                    const VkImageSubresource sub=read<VkImageSubresource>(subresource);
+                    pointer(output,sizeof(VkSubresourceLayout),true);
+                    VkSubresourceLayout layout{};
+                    reinterpret_cast<PFN_vkGetImageSubresourceLayout>(fn)(
+                        device,image,&sub,&layout);
+                    memcpy(pointer(output,sizeof(layout),true),&layout,sizeof(layout));
+                    break;
+                }
+                case ServiceAdapter::VkImageRequirements2:
+                case ServiceAdapter::VkBufferRequirements2:{
+                    // VkMemoryRequirements2 carries 64-bit sizes but its
+                    // pNext pointer occupies one word in the AArch32 guest.
+                    struct GuestRequirementsInfo2 {
+                        u32 type,next;
+                        alignas(8) u64 object;
+                    };
+                    struct GuestRequirements2 {
+                        u32 type,next;
+                        alignas(8) u64 size,alignment;
+                        u32 bits,reserved;
+                    };
+                    struct GuestDedicatedRequirements {
+                        u32 type,next,prefers,required;
+                    };
+                    static_assert(sizeof(GuestRequirementsInfo2)==16 &&
+                                  offsetof(GuestRequirementsInfo2,object)==8);
+                    static_assert(sizeof(GuestRequirements2)==32 &&
+                                  offsetof(GuestRequirements2,size)==8);
+                    auto guest=read<GuestRequirementsInfo2>(r[1]);
+                    if(guest.next)
+                        throw std::runtime_error("ARM32 Vulkan memory requirements input pNext unsupported");
+                    const bool image=binding.adapter==ServiceAdapter::VkImageRequirements2;
+                    if(guest.type!=(image?VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2:
+                                          VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2))
+                        throw std::runtime_error("ARM32 Vulkan memory requirements input sType mismatch");
+                    const u32 out=r[2];
+                    auto guest_out=read<GuestRequirements2>(out);
+                    if(guest_out.type!=VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2)
+                        throw std::runtime_error("ARM32 Vulkan memory requirements output sType mismatch");
+                    VkMemoryDedicatedRequirements dedicated{
+                        VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,nullptr,VK_FALSE,VK_FALSE
+                    };
+                    if(guest_out.next){
+                        auto ext=read<GuestDedicatedRequirements>(guest_out.next);
+                        if(ext.type!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS || ext.next)
+                            throw std::runtime_error("ARM32 Vulkan memory requirements output pNext unsupported");
+                    }
+                    VkMemoryRequirements2 requirements{
+                        VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                        guest_out.next?&dedicated:nullptr,{}
+                    };
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    if(image){
+                        VkImageMemoryRequirementsInfo2 info{
+                            VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,nullptr,
+                            static_cast<VkImage>(vulkan_object(guest.object,"Vulkan image"))
+                        };
+                        reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(fn)(
+                            device,&info,&requirements);
+                    }else{
+                        VkBufferMemoryRequirementsInfo2 info{
+                            VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,nullptr,
+                            static_cast<VkBuffer>(vulkan_object(guest.object,"Vulkan buffer"))
+                        };
+                        reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(fn)(
+                            device,&info,&requirements);
+                    }
+                    guest_out.size=requirements.memoryRequirements.size;
+                    guest_out.alignment=requirements.memoryRequirements.alignment;
+                    guest_out.bits=requirements.memoryRequirements.memoryTypeBits;
+                    write<GuestRequirements2>(out,guest_out);
+                    if(guest_out.next){
+                        auto ext=read<GuestDedicatedRequirements>(guest_out.next);
+                        ext.prefers=dedicated.prefersDedicatedAllocation;
+                        ext.required=dedicated.requiresDedicatedAllocation;
+                        write<GuestDedicatedRequirements>(guest_out.next,ext);
+                    }
+                    break;
+                }
+                case ServiceAdapter::VkImageBind2:
+                case ServiceAdapter::VkBufferBind2:{
+                    struct GuestBindMemoryInfo {
+                        u32 type,next;
+                        alignas(8) u64 object,memory,offset;
+                    };
+                    static_assert(sizeof(GuestBindMemoryInfo)==32 &&
+                                  offsetof(GuestBindMemoryInfo,memory)==16);
+                    if(r[1]>4096)throw std::runtime_error("ARM32 Vulkan memory bind count exceeds limit");
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const bool image=binding.adapter==ServiceAdapter::VkImageBind2;
+                    if(image){
+                        std::vector<VkBindImageMemoryInfo> infos;
+                        infos.reserve(r[1]);
+                        for(u32 i=0;i<r[1];i++){
+                            auto g=read<GuestBindMemoryInfo>(
+                                r[2]+size_t(i)*sizeof(GuestBindMemoryInfo));
+                            if(g.type!=VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO || g.next)
+                                throw std::runtime_error("ARM32 Vulkan image memory binding has unsupported pNext or sType");
+                            infos.push_back({VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,nullptr,
+                                static_cast<VkImage>(vulkan_object(g.object,"Vulkan image")),
+                                static_cast<VkDeviceMemory>(vulkan_object(g.memory,"Vulkan memory")),g.offset});
+                        }
+                        r[0]=static_cast<u32>(
+                            reinterpret_cast<PFN_vkBindImageMemory2>(fn)(device,r[1],infos.data()));
+                    }else{
+                        std::vector<VkBindBufferMemoryInfo> infos;
+                        infos.reserve(r[1]);
+                        for(u32 i=0;i<r[1];i++){
+                            auto g=read<GuestBindMemoryInfo>(
+                                r[2]+size_t(i)*sizeof(GuestBindMemoryInfo));
+                            if(g.type!=VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO || g.next)
+                                throw std::runtime_error("ARM32 Vulkan buffer memory binding has unsupported pNext or sType");
+                            infos.push_back({VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,nullptr,
+                                static_cast<VkBuffer>(vulkan_object(g.object,"Vulkan buffer")),
+                                static_cast<VkDeviceMemory>(vulkan_object(g.memory,"Vulkan memory")),g.offset});
+                        }
+                        r[0]=static_cast<u32>(
+                            reinterpret_cast<PFN_vkBindBufferMemory2>(fn)(device,r[1],infos.data()));
+                    }
+                    break;
+                }
+                case ServiceAdapter::VkImageRequirements:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto image=static_cast<VkImage>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan image"));
+                    const u32 out=read<u32>(r[13]);
+                    pointer(out,20,true);
+                    VkMemoryRequirements requirements{};
+                    reinterpret_cast<PFN_vkGetImageMemoryRequirements>(fn)(device,image,&requirements);
+                    write<u64>(out,requirements.size);
+                    write<u64>(out+8,requirements.alignment);
+                    write<u32>(out+16,requirements.memoryTypeBits);
+                    break;
+                }
+                case ServiceAdapter::VkImageBind:{
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto image=static_cast<VkImage>(
+                        vulkan_object(u64(r[2])|(u64(r[3])<<32),"Vulkan image"));
+                    auto memory=static_cast<VkDeviceMemory>(
+                        vulkan_object(read<u64>(r[13]),"Vulkan memory"));
+                    const u64 offset=read<u64>(r[13]+8);
+                    r[0]=static_cast<u32>(
+                        reinterpret_cast<PFN_vkBindImageMemory>(fn)(device,image,memory,offset));
+                    break;
+                }
+                case ServiceAdapter::VkImageCreate:{
+                    struct GuestImageInfo {
+                        u32 type,next,flags,image_type,format,width,height,depth,mip_levels,
+                            array_layers,samples,tiling,usage,sharing,family_count,families,layout;
+                    };
+                    static_assert(sizeof(GuestImageInfo)==68);
+                    auto g=read<GuestImageInfo>(r[1]);
+                    if(g.next)throw std::runtime_error("ARM32 image creation has unsupported pNext");
+                    if(r[2])throw std::runtime_error("ARM32 image allocation callbacks require a bridge");
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    std::vector<u32> families;
+                    if(g.sharing==VK_SHARING_MODE_CONCURRENT && g.family_count){
+                        if(g.family_count>64)throw std::runtime_error("ARM32 image queue-family count exceeds limit");
+                        auto* p=static_cast<const u32*>(pointer(g.families,g.family_count*sizeof(u32),false));
+                        families.assign(p,p+g.family_count);
+                    }
+                    VkImageCreateInfo info{
+                        static_cast<VkStructureType>(g.type),nullptr,g.flags,
+                        static_cast<VkImageType>(g.image_type),static_cast<VkFormat>(g.format),
+                        {g.width,g.height,g.depth},g.mip_levels,g.array_layers,
+                        static_cast<VkSampleCountFlagBits>(g.samples),static_cast<VkImageTiling>(g.tiling),
+                        g.usage,static_cast<VkSharingMode>(g.sharing),
+                        static_cast<u32>(families.size()),families.data(),
+                        static_cast<VkImageLayout>(g.layout)
+                    };
+                    VkImage image=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateImage>(fn)(device,&info,nullptr,&image);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(image,"Vulkan image"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkQueryPoolResults:{
+                    // AAPCS32 after the aligned VkQueryPool r2/r3:
+                    // first,count,size_t,data,stride(u64),flags are stacked.
+                    const u32 stack=r[13];
+                    const u32 first=read<u32>(stack),count=read<u32>(stack+4),
+                              size=read<u32>(stack+8),addr=read<u32>(stack+12);
+                    if(size>128*1024*1024)
+                        throw std::runtime_error("ARM32 Vulkan query result buffer exceeds 128 MiB");
+                    if(count>65536)
+                        throw std::runtime_error("ARM32 Vulkan query result count exceeds limit");
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    auto pool=static_cast<VkQueryPool>(vulkan_object(
+                        u64(r[2])|(u64(r[3])<<32),"Vulkan query pool"));
+                    auto* data=addr?pointer(addr,size,true):nullptr;
+                    r[0]=static_cast<u32>(reinterpret_cast<PFN_vkGetQueryPoolResults>(fn)(
+                        device,pool,first,count,size,data,
+                        read<u64>(stack+16),read<u32>(stack+24)));
+                    break;
+                }
+                case ServiceAdapter::VkQueryPoolDestroy:{
+                    destroy_vulkan_device_object<VkQueryPool,PFN_vkDestroyQueryPool>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan query pool");
+                    break;
+                }
+                case ServiceAdapter::VkQueryPoolCreate:{
+                    struct GuestQueryPoolInfo {
+                        u32 type,next,flags,query_type,count,statistics;
+                    };
+                    auto g=read<GuestQueryPoolInfo>(r[1]);
+                    if(g.next)throw std::runtime_error("ARM32 query pool has unsupported pNext");
+                    if(g.count>65536)throw std::runtime_error("ARM32 query pool count exceeds limit");
+                    const u32 out=r[3];
+                    pointer(out,sizeof(u64),true);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    VkQueryPoolCreateInfo info{
+                        static_cast<VkStructureType>(g.type),nullptr,g.flags,
+                        static_cast<VkQueryType>(g.query_type),g.count,g.statistics
+                    };
+                    VkQueryPool pool=VK_NULL_HANDLE;
+                    VkResult result=reinterpret_cast<PFN_vkCreateQueryPool>(fn)(device,&info,nullptr,&pool);
+                    if(result==VK_SUCCESS)write<u64>(out,object_token(pool,"Vulkan query pool"));
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkDescriptorSetsUpdate:{
+                    struct GuestWriteDescriptor {
+                        u32 type,next;
+                        alignas(8) u64 set;
+                        u32 binding,element,count,descriptor_type;
+                        u32 image_info,buffer_info,texel_views;
+                    };
+                    struct GuestCopyDescriptor {
+                        u32 type,next;
+                        alignas(8) u64 source_set;
+                        u32 source_binding,source_element;
+                        alignas(8) u64 destination_set;
+                        u32 destination_binding,destination_element,count;
+                    };
+                    struct GuestImageDescriptor {
+                        u64 sampler,view;
+                        u32 layout,padding;
+                    };
+                    struct GuestBufferDescriptor {
+                        u64 buffer,offset,range;
+                    };
+                    static_assert(sizeof(GuestWriteDescriptor)==48 &&
+                                  offsetof(GuestWriteDescriptor,set)==8 &&
+                                  offsetof(GuestWriteDescriptor,image_info)==32);
+                    static_assert(sizeof(GuestCopyDescriptor)==48 &&
+                                  offsetof(GuestCopyDescriptor,destination_set)==24);
+                    static_assert(sizeof(VkDescriptorImageInfo)==24 &&
+                                  sizeof(VkDescriptorBufferInfo)==24);
+                    static_assert(sizeof(GuestImageDescriptor)==24 &&
+                                  sizeof(GuestBufferDescriptor)==24);
+                    const u32 write_count=r[1],copy_count=r[3],
+                              copy_addr=read<u32>(r[13]);
+                    if(write_count>4096 || copy_count>4096)
+                        throw std::runtime_error("ARM32 Vulkan descriptor update batch exceeds limit");
+                    struct WriteStorage {
+                        std::vector<VkDescriptorImageInfo> images;
+                        std::vector<VkDescriptorBufferInfo> buffers;
+                        std::vector<VkBufferView> views;
+                    };
+                    std::vector<WriteStorage> storage(write_count);
+                    std::vector<VkWriteDescriptorSet> writes(write_count);
+                    std::vector<VkCopyDescriptorSet> copies(copy_count);
+                    for(u32 i=0;i<write_count;i++){
+                        auto guest=read<GuestWriteDescriptor>(
+                            r[2]+size_t(i)*sizeof(GuestWriteDescriptor));
+                        if(guest.type!=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || guest.next)
+                            throw std::runtime_error("ARM32 Vulkan descriptor write has unsupported sType or pNext");
+                        if(guest.count>65536)
+                            throw std::runtime_error("ARM32 Vulkan descriptor write size exceeds limit");
+                        auto& out=writes[i];
+                        auto& scratch=storage[i];
+                        out.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        out.dstSet=static_cast<VkDescriptorSet>(
+                            vulkan_object(guest.set,"Vulkan descriptor set"));
+                        out.dstBinding=guest.binding;
+                        out.dstArrayElement=guest.element;
+                        out.descriptorCount=guest.count;
+                        out.descriptorType=static_cast<VkDescriptorType>(guest.descriptor_type);
+                        switch(out.descriptorType){
+                            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:{
+                                if(guest.count && !guest.image_info)
+                                    throw std::runtime_error("ARM32 Vulkan descriptor image info is null");
+                                scratch.images.reserve(guest.count);
+                                for(u32 j=0;j<guest.count;j++){
+                                    auto image=read<GuestImageDescriptor>(
+                                        guest.image_info+size_t(j)*sizeof(GuestImageDescriptor));
+                                    scratch.images.push_back({
+                                        static_cast<VkSampler>(
+                                            vulkan_object(image.sampler,"Vulkan sampler")),
+                                        static_cast<VkImageView>(
+                                            vulkan_object(image.view,"Vulkan image view")),
+                                        static_cast<VkImageLayout>(image.layout)
+                                    });
+                                }
+                                out.pImageInfo=scratch.images.data();
+                                break;
+                            }
+                            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:{
+                                if(guest.count && !guest.buffer_info)
+                                    throw std::runtime_error("ARM32 Vulkan descriptor buffer info is null");
+                                scratch.buffers.reserve(guest.count);
+                                for(u32 j=0;j<guest.count;j++){
+                                    auto buffer=read<GuestBufferDescriptor>(
+                                        guest.buffer_info+size_t(j)*sizeof(GuestBufferDescriptor));
+                                    scratch.buffers.push_back({
+                                        static_cast<VkBuffer>(
+                                            vulkan_object(buffer.buffer,"Vulkan buffer")),
+                                        buffer.offset,buffer.range
+                                    });
+                                }
+                                out.pBufferInfo=scratch.buffers.data();
+                                break;
+                            }
+                            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:{
+                                if(guest.count && !guest.texel_views)
+                                    throw std::runtime_error("ARM32 Vulkan texel-buffer views are null");
+                                scratch.views.reserve(guest.count);
+                                for(u32 j=0;j<guest.count;j++)
+                                    scratch.views.push_back(static_cast<VkBufferView>(
+                                        vulkan_object(read<u64>(
+                                            guest.texel_views+size_t(j)*sizeof(u64)),
+                                            "Vulkan buffer view")));
+                                out.pTexelBufferView=scratch.views.data();
+                                break;
+                            }
+                            default:
+                                throw std::runtime_error("unsupported ARM32 Vulkan descriptor write type "+
+                                    std::to_string(guest.descriptor_type));
+                        }
+                    }
+                    for(u32 i=0;i<copy_count;i++){
+                        auto guest=read<GuestCopyDescriptor>(
+                            copy_addr+size_t(i)*sizeof(GuestCopyDescriptor));
+                        if(guest.type!=VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET || guest.next)
+                            throw std::runtime_error("ARM32 Vulkan descriptor copy has unsupported sType or pNext");
+                        copies[i]={
+                            VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,nullptr,
+                            static_cast<VkDescriptorSet>(
+                                vulkan_object(guest.source_set,"Vulkan descriptor set")),
+                            guest.source_binding,guest.source_element,
+                            static_cast<VkDescriptorSet>(
+                                vulkan_object(guest.destination_set,"Vulkan descriptor set")),
+                            guest.destination_binding,guest.destination_element,guest.count
+                        };
+                    }
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    reinterpret_cast<PFN_vkUpdateDescriptorSets>(fn)(
+                        device,write_count,writes.data(),copy_count,copies.data());
+                    break;
+                }
+                case ServiceAdapter::VkDescriptorSetsAllocate:{
+                    struct GuestDescriptorSetInfo {
+                        u32 type,next;
+                        alignas(8) u64 pool;
+                        u32 count,layouts;
+                    };
+                    static_assert(sizeof(GuestDescriptorSetInfo)==24 && offsetof(GuestDescriptorSetInfo,pool)==8);
+                    auto guest=read<GuestDescriptorSetInfo>(r[1]);
+                    if(guest.next)throw std::runtime_error("ARM32 descriptor set allocation has unsupported pNext");
+                    if(guest.count>16384)
+                        throw std::runtime_error("ARM32 descriptor set count exceeds 16384: count="+
+                            std::to_string(guest.count)+", type="+std::to_string(guest.type)+
+                            ", info="+std::to_string(r[1]));
+                    const u32 output=r[2];
+                    if(guest.count)pointer(output,size_t(guest.count)*sizeof(u64),true);
+                    std::vector<VkDescriptorSetLayout> layouts;
+                    layouts.reserve(guest.count);
+                    for(u32 i=0;i<guest.count;i++)
+                        layouts.push_back(static_cast<VkDescriptorSetLayout>(
+                            vulkan_object(read<u64>(guest.layouts+size_t(i)*sizeof(u64)),
+                                          "Vulkan descriptor set layout")));
+                    VkDescriptorSetAllocateInfo info{
+                        static_cast<VkStructureType>(guest.type),nullptr,
+                        static_cast<VkDescriptorPool>(vulkan_object(guest.pool,"Vulkan descriptor pool")),
+                        guest.count,layouts.data()
+                    };
+                    std::vector<VkDescriptorSet> created(guest.count,VK_NULL_HANDLE);
+                    auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    VkResult result=reinterpret_cast<PFN_vkAllocateDescriptorSets>(fn)(
+                        device,&info,created.data());
+                    if(result==VK_SUCCESS)
+                        for(u32 i=0;i<guest.count;i++)
+                            write<u64>(output+size_t(i)*sizeof(u64),
+                                       created[i]?object_token(created[i],"Vulkan descriptor set"):0);
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::VkImageDestroy:{
+                    destroy_vulkan_device_object<VkImage,PFN_vkDestroyImage>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan image");
+                    break;
+                }
+                case ServiceAdapter::VkBufferDestroy:{
+                    destroy_vulkan_device_object<VkBuffer,PFN_vkDestroyBuffer>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan buffer");
+                    break;
+                }
+                case ServiceAdapter::VkFramebufferDestroy:{
+                    destroy_vulkan_device_object<VkFramebuffer,PFN_vkDestroyFramebuffer>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan framebuffer");
+                    break;
+                }
+                case ServiceAdapter::VkRenderPassDestroy:{
+                    destroy_vulkan_device_object<VkRenderPass,PFN_vkDestroyRenderPass>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan render pass");
+                    break;
+                }
+                case ServiceAdapter::VkSamplerDestroy:{
+                    destroy_vulkan_device_object<VkSampler,PFN_vkDestroySampler>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan sampler");
+                    break;
+                }
+                case ServiceAdapter::VkSemaphoreDestroy:{
+                    destroy_vulkan_device_object<VkSemaphore,PFN_vkDestroySemaphore>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan semaphore");
+                    break;
+                }
+                case ServiceAdapter::VkDescriptorLayoutDestroy:{
+                    destroy_vulkan_device_object<VkDescriptorSetLayout,PFN_vkDestroyDescriptorSetLayout>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan descriptor set layout");
+                    break;
+                }
+                case ServiceAdapter::VkPipelineLayoutDestroy:{
+                    destroy_vulkan_device_object<VkPipelineLayout,PFN_vkDestroyPipelineLayout>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline layout");
+                    break;
+                }
+                case ServiceAdapter::VkPipelineDestroy:{
+                    destroy_vulkan_device_object<VkPipeline,PFN_vkDestroyPipeline>(
+                        fn,r[0],u64(r[2])|(u64(r[3])<<32),"Vulkan pipeline");
+                    break;
+                }
+                case ServiceAdapter::VkGraphicsPipelinesCreate:{
+                    // Vulkan non-dispatchable handles are 64-bit even for AArch32.
+                    // All pointers, size_t fields and nested create-info records are 32-bit.
+                    struct GuestPipelineInfo {
+                        u32 type,next,flags,stage_count,stages,vertex,input,tess,viewport,raster,multisample,depth,blend,dynamic;
+                        alignas(8) u64 layout,pass;
+                        u32 subpass,padding;
+                        u64 base;
+                        int32_t base_index,pad_end;
+                    };
+                    struct GuestStageInfo {u32 type,next,flags,stage;alignas(8) u64 module;u32 name,specialization;};
+                    struct GuestSpecialization {u32 count,entries,data_size,data;};
+                    struct GuestSpecializationEntry {u32 constant_id,offset,size;};
+                    struct GuestVertexInput {u32 type,next,flags,binding_count,bindings,attribute_count,attributes;};
+                    struct GuestInputAssembly {u32 type,next,flags,topology,restart;};
+                    struct GuestTessellation {u32 type,next,flags,points;};
+                    struct GuestViewportState {u32 type,next,flags,viewport_count,viewports,scissor_count,scissors;};
+                    struct GuestRaster {u32 type,next,flags,depth_clamp,discard,polygon,cull,front,depth_bias;float bias_constant,bias_clamp,bias_slope,line_width;};
+                    struct GuestMultisample {u32 type,next,flags,samples,shading;float min_shading;u32 masks,alpha_cover,alpha_one;};
+                    struct GuestDepthStencil {
+                        u32 type,next,flags,depth_test,depth_write,depth_compare,depth_bounds,stencil_test;
+                        VkStencilOpState front,back;float min_depth,max_depth;
+                    };
+                    struct GuestColorBlend {u32 type,next,flags,logic_enable,logic,attachment_count,attachments;float constants[4];};
+                    struct GuestDynamicState {u32 type,next,flags,count,states;};
+                    static_assert(sizeof(GuestPipelineInfo)==96 && offsetof(GuestPipelineInfo,layout)==56 &&
+                                  offsetof(GuestPipelineInfo,base)==80);
+                    static_assert(sizeof(GuestStageInfo)==32 && offsetof(GuestStageInfo,module)==16);
+                    static_assert(sizeof(GuestRaster)==52 && sizeof(GuestMultisample)==36);
+                    static_assert(sizeof(GuestDepthStencil)==96 && sizeof(GuestColorBlend)==44);
+                    struct StageStorage {
+                        std::string entry;
+                        std::vector<VkSpecializationMapEntry> entries;
+                        VkSpecializationInfo spec{};
+                    };
+                    struct PipelineStorage {
+                        VkGraphicsPipelineCreateInfo info{};
+                        std::vector<StageStorage> stage_storage;
+                        std::vector<VkPipelineShaderStageCreateInfo> stages;
+                        VkPipelineVertexInputStateCreateInfo vertex{};
+                        std::vector<VkVertexInputBindingDescription> bindings;
+                        std::vector<VkVertexInputAttributeDescription> attributes;
+                        VkPipelineInputAssemblyStateCreateInfo input{};
+                        VkPipelineTessellationStateCreateInfo tess{};
+                        VkPipelineViewportStateCreateInfo viewport{};
+                        std::vector<VkViewport> viewports;
+                        std::vector<VkRect2D> scissors;
+                        VkPipelineRasterizationStateCreateInfo raster{};
+                        VkPipelineMultisampleStateCreateInfo multisample{};
+                        std::vector<VkSampleMask> masks;
+                        VkPipelineDepthStencilStateCreateInfo depth{};
+                        VkPipelineColorBlendStateCreateInfo blend{};
+                        std::vector<VkPipelineColorBlendAttachmentState> attachments;
+                        VkPipelineDynamicStateCreateInfo dynamic{};
+                        std::vector<VkDynamicState> dynamic_states;
+                    };
+                    const u32 stack=regs()[13];
+                    const u32 count=read<u32>(stack),infos_addr=read<u32>(stack+4),allocator=read<u32>(stack+8),
+                              output=read<u32>(stack+12);
+                    if(allocator)throw std::runtime_error("ARM32 Vulkan allocation callbacks require an ABI bridge");
+                    if(count>8192)
+                        throw std::runtime_error("ARM32 graphics pipeline batch exceeds 8192: "+
+                            std::to_string(count));
+                    if(count)pointer(output,size_t(count)*sizeof(u64),true);
+                    const auto device=static_cast<VkDevice>(native_object(r[0],"Vulkan device"));
+                    const u64 cache_token=u64(r[2])|(u64(r[3])<<32);
+                    const auto cache=cache_token?static_cast<VkPipelineCache>(
+                        vulkan_object(cache_token,"Vulkan pipeline cache")):VK_NULL_HANDLE;
+                    auto no_next=[](u32 next,const char* what){
+                        if(next)throw std::runtime_error(std::string("unsupported ARM32 Vulkan pNext in ")+what);
+                    };
+                    std::vector<PipelineStorage> storage(count);
+                    std::vector<VkGraphicsPipelineCreateInfo> infos(count);
+                    for(u32 i=0;i<count;i++){
+                        auto& st=storage[i];
+                        const auto g=read<GuestPipelineInfo>(infos_addr+size_t(i)*sizeof(GuestPipelineInfo));
+                        no_next(g.next,"graphics pipeline");
+                        st.info.sType=static_cast<VkStructureType>(g.type);
+                        st.info.flags=g.flags;
+                        st.info.stageCount=g.stage_count;
+                        st.info.layout=static_cast<VkPipelineLayout>(vulkan_object(g.layout,"Vulkan pipeline layout"));
+                        st.info.renderPass=static_cast<VkRenderPass>(vulkan_object(g.pass,"Vulkan render pass"));
+                        st.info.subpass=g.subpass;
+                        st.info.basePipelineHandle=g.base?static_cast<VkPipeline>(
+                            vulkan_object(g.base,"Vulkan pipeline")):VK_NULL_HANDLE;
+                        st.info.basePipelineIndex=g.base_index;
+                        if(g.stage_count>32)throw std::runtime_error("ARM32 graphics pipeline has too many shader stages");
+                        st.stages.resize(g.stage_count);
+                        st.stage_storage.resize(g.stage_count);
+                        for(u32 j=0;j<g.stage_count;j++){
+                            auto s=read<GuestStageInfo>(g.stages+size_t(j)*sizeof(GuestStageInfo));
+                            no_next(s.next,"shader stage");
+                            auto& d=st.stages[j];
+                            auto& scratch=st.stage_storage[j];
+                            d.sType=static_cast<VkStructureType>(s.type);
+                            d.flags=s.flags;
+                            d.stage=static_cast<VkShaderStageFlagBits>(s.stage);
+                            d.module=static_cast<VkShaderModule>(vulkan_object(s.module,"Vulkan shader module"));
+                            scratch.entry=string(s.name);
+                            d.pName=scratch.entry.c_str();
+                            if(s.specialization){
+                                auto sp=read<GuestSpecialization>(s.specialization);
+                                if(sp.count>4096)throw std::runtime_error("ARM32 Vulkan specialization entry count exceeds limit");
+                                scratch.entries.reserve(sp.count);
+                                for(u32 k=0;k<sp.count;k++){
+                                    auto e=read<GuestSpecializationEntry>(sp.entries+size_t(k)*sizeof(GuestSpecializationEntry));
+                                    scratch.entries.push_back({e.constant_id,e.offset,e.size});
+                                }
+                                scratch.spec={sp.count,scratch.entries.data(),sp.data_size,
+                                              sp.data?pointer(sp.data,sp.data_size,false):nullptr};
+                                d.pSpecializationInfo=&scratch.spec;
+                            }
+                        }
+                        st.info.pStages=st.stages.data();
+                        if(g.vertex){
+                            auto v=read<GuestVertexInput>(g.vertex);no_next(v.next,"vertex input");
+                            st.vertex.sType=static_cast<VkStructureType>(v.type);st.vertex.flags=v.flags;
+                            st.vertex.vertexBindingDescriptionCount=v.binding_count;
+                            st.vertex.vertexAttributeDescriptionCount=v.attribute_count;
+                            if(v.binding_count>256 || v.attribute_count>256)throw std::runtime_error("ARM32 vertex input exceeds limit");
+                            if(v.binding_count){
+                                auto* p=static_cast<const VkVertexInputBindingDescription*>(
+                                    pointer(v.bindings,size_t(v.binding_count)*sizeof(VkVertexInputBindingDescription),false));
+                                st.bindings.assign(p,p+v.binding_count);
+                            }
+                            if(v.attribute_count){
+                                auto* p=static_cast<const VkVertexInputAttributeDescription*>(
+                                    pointer(v.attributes,size_t(v.attribute_count)*sizeof(VkVertexInputAttributeDescription),false));
+                                st.attributes.assign(p,p+v.attribute_count);
+                            }
+                            st.vertex.pVertexBindingDescriptions=st.bindings.data();
+                            st.vertex.pVertexAttributeDescriptions=st.attributes.data();
+                            st.info.pVertexInputState=&st.vertex;
+                        }
+                        if(g.input){
+                            auto a=read<GuestInputAssembly>(g.input);no_next(a.next,"input assembly");
+                            st.input.sType=static_cast<VkStructureType>(a.type);st.input.flags=a.flags;
+                            st.input.topology=static_cast<VkPrimitiveTopology>(a.topology);
+                            st.input.primitiveRestartEnable=a.restart;
+                            st.info.pInputAssemblyState=&st.input;
+                        }
+                        if(g.tess){
+                            auto a=read<GuestTessellation>(g.tess);no_next(a.next,"tessellation");
+                            st.tess.sType=static_cast<VkStructureType>(a.type);st.tess.flags=a.flags;
+                            st.tess.patchControlPoints=a.points;st.info.pTessellationState=&st.tess;
+                        }
+                        if(g.viewport){
+                            auto a=read<GuestViewportState>(g.viewport);no_next(a.next,"viewport");
+                            st.viewport.sType=static_cast<VkStructureType>(a.type);st.viewport.flags=a.flags;
+                            st.viewport.viewportCount=a.viewport_count;st.viewport.scissorCount=a.scissor_count;
+                            if(a.viewport_count>16 || a.scissor_count>16)throw std::runtime_error("ARM32 viewport count exceeds limit");
+                            if(a.viewports && a.viewport_count){
+                                auto* p=static_cast<const VkViewport*>(pointer(a.viewports,
+                                    size_t(a.viewport_count)*sizeof(VkViewport),false));
+                                st.viewports.assign(p,p+a.viewport_count);
+                            }
+                            if(a.scissors && a.scissor_count){
+                                auto* p=static_cast<const VkRect2D*>(pointer(a.scissors,
+                                    size_t(a.scissor_count)*sizeof(VkRect2D),false));
+                                st.scissors.assign(p,p+a.scissor_count);
+                            }
+                            st.viewport.pViewports=st.viewports.empty()?nullptr:st.viewports.data();
+                            st.viewport.pScissors=st.scissors.empty()?nullptr:st.scissors.data();
+                            st.info.pViewportState=&st.viewport;
+                        }
+                        if(g.raster){
+                            auto a=read<GuestRaster>(g.raster);no_next(a.next,"rasterization");
+                            st.raster.sType=static_cast<VkStructureType>(a.type);st.raster.flags=a.flags;
+                            st.raster.depthClampEnable=a.depth_clamp;st.raster.rasterizerDiscardEnable=a.discard;
+                            st.raster.polygonMode=static_cast<VkPolygonMode>(a.polygon);
+                            st.raster.cullMode=a.cull;st.raster.frontFace=static_cast<VkFrontFace>(a.front);
+                            st.raster.depthBiasEnable=a.depth_bias;st.raster.depthBiasConstantFactor=a.bias_constant;
+                            st.raster.depthBiasClamp=a.bias_clamp;st.raster.depthBiasSlopeFactor=a.bias_slope;
+                            st.raster.lineWidth=a.line_width;st.info.pRasterizationState=&st.raster;
+                        }
+                        if(g.multisample){
+                            auto a=read<GuestMultisample>(g.multisample);no_next(a.next,"multisampling");
+                            st.multisample.sType=static_cast<VkStructureType>(a.type);st.multisample.flags=a.flags;
+                            st.multisample.rasterizationSamples=static_cast<VkSampleCountFlagBits>(a.samples);
+                            st.multisample.sampleShadingEnable=a.shading;st.multisample.minSampleShading=a.min_shading;
+                            st.multisample.alphaToCoverageEnable=a.alpha_cover;st.multisample.alphaToOneEnable=a.alpha_one;
+                            if(a.masks){
+                                if(!a.samples || a.samples>64 || (a.samples&(a.samples-1)))
+                                    throw std::runtime_error("unsupported ARM32 Vulkan sample count");
+                                size_t n=(a.samples+31)/32;
+                                auto* p=static_cast<const VkSampleMask*>(pointer(a.masks,n*sizeof(VkSampleMask),false));
+                                st.masks.assign(p,p+n);st.multisample.pSampleMask=st.masks.data();
+                            }
+                            st.info.pMultisampleState=&st.multisample;
+                        }
+                        if(g.depth){
+                            auto a=read<GuestDepthStencil>(g.depth);no_next(a.next,"depth-stencil");
+                            st.depth.sType=static_cast<VkStructureType>(a.type);st.depth.flags=a.flags;
+                            st.depth.depthTestEnable=a.depth_test;st.depth.depthWriteEnable=a.depth_write;
+                            st.depth.depthCompareOp=static_cast<VkCompareOp>(a.depth_compare);
+                            st.depth.depthBoundsTestEnable=a.depth_bounds;st.depth.stencilTestEnable=a.stencil_test;
+                            st.depth.front=a.front;st.depth.back=a.back;
+                            st.depth.minDepthBounds=a.min_depth;st.depth.maxDepthBounds=a.max_depth;
+                            st.info.pDepthStencilState=&st.depth;
+                        }
+                        if(g.blend){
+                            auto a=read<GuestColorBlend>(g.blend);no_next(a.next,"color blending");
+                            st.blend.sType=static_cast<VkStructureType>(a.type);st.blend.flags=a.flags;
+                            st.blend.logicOpEnable=a.logic_enable;st.blend.logicOp=static_cast<VkLogicOp>(a.logic);
+                            st.blend.attachmentCount=a.attachment_count;
+                            if(a.attachment_count>32)throw std::runtime_error("ARM32 color attachments exceed limit");
+                            if(a.attachment_count){
+                                auto* p=static_cast<const VkPipelineColorBlendAttachmentState*>(
+                                    pointer(a.attachments,size_t(a.attachment_count)*sizeof(VkPipelineColorBlendAttachmentState),false));
+                                st.attachments.assign(p,p+a.attachment_count);
+                            }
+                            st.blend.pAttachments=st.attachments.data();
+                            memcpy(st.blend.blendConstants,a.constants,sizeof(a.constants));
+                            st.info.pColorBlendState=&st.blend;
+                        }
+                        if(g.dynamic){
+                            auto a=read<GuestDynamicState>(g.dynamic);no_next(a.next,"dynamic pipeline state");
+                            st.dynamic.sType=static_cast<VkStructureType>(a.type);st.dynamic.flags=a.flags;
+                            st.dynamic.dynamicStateCount=a.count;
+                            if(a.count>256)throw std::runtime_error("ARM32 dynamic states exceed limit");
+                            for(u32 j=0;j<a.count;j++)
+                                st.dynamic_states.push_back(static_cast<VkDynamicState>(read<u32>(a.states+j*4)));
+                            st.dynamic.pDynamicStates=st.dynamic_states.data();
+                            st.info.pDynamicState=&st.dynamic;
+                        }
+                        infos[i]=st.info;
+                    }
+                    std::vector<VkPipeline> created(count,VK_NULL_HANDLE);
+                    VkResult result=reinterpret_cast<PFN_vkCreateGraphicsPipelines>(fn)(
+                        device,cache,count,infos.data(),nullptr,created.data());
+                    if(result==VK_SUCCESS)
+                        for(u32 i=0;i<count;i++)
+                            write<u64>(output+size_t(i)*sizeof(u64),
+                                       created[i]?object_token(created[i],"Vulkan pipeline"):0);
+                    r[0]=static_cast<u32>(result);
+                    break;
+                }
+                case ServiceAdapter::LaunchParameter:{
+                    const u32 out=r[0],capacity=r[2];
+                    pointer(out,4,true);
+                    auto* data=capacity?static_cast<uint8_t*>(pointer(r[1],capacity,true)):nullptr;
+                    size_t size=0;
+                    r[0]=reinterpret_cast<u32(*)(size_t*,uint8_t*,size_t)>(fn)(&size,data,capacity);
+                    if(r[0]){
+                        if(size>UINT32_MAX)throw std::runtime_error("launch parameter size exceeds ARM32");
+                        write<u32>(out,size);
+                    }
+                    break;
                 }
                 case ServiceAdapter::OutMemoryInfo:{
                     auto* memory=pointer(r[0],64,true);

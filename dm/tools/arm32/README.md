@@ -96,7 +96,7 @@ The app records and reuses prewarm keys locally in `pso_user.tsv`. By default, i
 
 ## Runtime tests
 
-Use matching `nx_arm32_compile` and `nx_arm32_cli` binaries in `NX_ARM32_COMPILER` and `NX_ARM32_RUNTIME`. For the host-callback tests, build [the fixture host](../tests/fixtures/Arm32HostCallbacks.cpp) with C++20 against the ARM32 runtime, Dynarmic, mcl, and fmt, and set `NX_ARM32_CALLBACK_HOST` to that executable.
+Use matching `nx_arm32_compile` and `nx_arm32_cli` binaries in `NX_ARM32_COMPILER` and `NX_ARM32_RUNTIME`. For the host-callback tests, build [the fixture host](../tests/fixtures/Arm32HostCallbacks.cpp) with C++20, `-I dm/third_party/vulkan-headers/include`, and the ARM32 runtime, Dynarmic, mcl, and fmt, and set `NX_ARM32_CALLBACK_HOST` to that executable.
 
 ```sh
 python3 -m unittest discover -s dm/tools/tests -p 'test_arm32*.py' -v

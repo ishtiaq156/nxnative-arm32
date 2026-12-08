@@ -150,17 +150,24 @@ HLE_FORCE("_ZN2nn6applet23GetAppletResourceUserIdEv", "applet resource user ID; 
 // the profile's launch_param describes, for a program of a multi-program application run by itself: Super Mario 3D All-Stars' games quit without the launcher's language and two volumes
 // (fields: lang8, the language code GetDesiredLanguage gives; f32:<value>; u32:<value>; hex:<bytes>). Handed over once, as a popped parameter
 static uint64_t h_oe_GetLang(void);
-HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: what the program that started this one handed over, else the profile's launch_param; once", unsigned, h_oe_PopLaunchParam, size_t *out, uint8_t *buf, size_t n) {
-    static _Atomic int popped; if (out) *out = 0;
+static unsigned pop_launch_parameter(size_t *out, uint8_t *buf, size_t n, bool total_size) {
+    static _Atomic int popped; if (out && !total_size) *out = 0;
     const char *f = getenv("DM_LAUNCH_PARAM");
     if ((!(f && *f) && !*DM_GAME_LAUNCH_PARAM) || atomic_exchange(&popped, 1)) return 0;
     if (f && *f) {
         FILE *fp = fopen(f, "rb");
         if (!fp) { LOG("[RED] oe::TryPopLaunchParameter: cannot open DM_LAUNCH_PARAM %s", f); return 0; }
-        size_t got = buf ? fread(buf, 1, n, fp) : 0; fclose(fp);
+        size_t got = buf ? fread(buf, 1, n, fp) : 0;
+        size_t length = got;
+        if (total_size && got == n) {
+            off_t end;
+            if (fseeko(fp, 0, SEEK_END) || (end = ftello(fp)) < 0) { fclose(fp); return 0; }
+            length = (size_t)end;
+        }
+        fclose(fp);
         LOG("oe::TryPopLaunchParameter: %zu bytes from %s", got, f);
-        if (!got) return 0;   // started with no parameter
-        if (out) *out = got;
+        if (!length) return 0;   // started with no parameter
+        if (out) *out = length;
         return 1;
     }
     uint8_t p[256]; size_t len = 0; char spec[512]; strlcpy(spec, DM_GAME_LAUNCH_PARAM, sizeof spec);
@@ -171,10 +178,18 @@ HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: what the 
         else if (!strncmp(t, "hex:", 4)) for (const char *h = t + 4; h[0] && h[1] && len < sizeof p; h += 2) { unsigned b; sscanf(h, "%2x", &b); p[len++] = (uint8_t)b; }
         else LOG("[RED] launch_param: field %s not understood", t);
     }
-    if (len > n) len = n;
-    memcpy(buf, p, len); if (out) *out = len;
-    LOG("oe::TryPopLaunchParameter: %zu bytes from the profile (%s)", len, DM_GAME_LAUNCH_PARAM);
+    size_t copied = len < n ? len : n;
+    if (copied) memcpy(buf, p, copied);
+    if (out) *out = total_size ? len : copied;
+    LOG("oe::TryPopLaunchParameter: %zu bytes from the profile (%s)", copied, DM_GAME_LAUNCH_PARAM);
     return 1;
+}
+HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: what the program that started this one handed over, else the profile's launch_param; once", unsigned, h_oe_PopLaunchParam, size_t *out, uint8_t *buf, size_t n) {
+    return pop_launch_parameter(out, buf, n, false);
+}
+// SDK 9.5.1 reports the storage length even when the buffer receives only a prefix.
+HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPjPvj", "ARM32 launch parameter with full storage size", unsigned, h_oe_PopLaunchParam32, size_t *out, uint8_t *buf, size_t n) {
+    return pop_launch_parameter(out, buf, n, true);
 }
 // Tears of the Kingdom (SDK 20.5.22): the index of the program that launched this one in a multi-program application. The SDK asks the applet proxy, which the host never opens
 // (null read in applet::GetPreviousProgramIndex right after the window setup); -1 = launched from the home menu

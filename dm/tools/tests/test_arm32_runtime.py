@@ -586,6 +586,291 @@ bx lr""", extended=True)
         self.fixture(assembly or 'push {lr}\nmov r0, #7\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}', symbols, extended=extended, extra_seeds=extra_seeds)
         return subprocess.run([CALLBACK_HOST, str(self.root)], capture_output=True, text=True, timeout=30, env=env)
 
+    @staticmethod
+    def authored_vulkan_device(image):
+        """Guest AArch32 create infos shared by the pipeline/descriptor callback tests."""
+        struct.pack_into('<8I', image, 0x1100, 1, 0, 7, 0x8001140, 0, 0, 1, 0x8001180)
+        struct.pack_into('<7I', image, 0x1140, 0, 0, 0x80011a0, 4, 0, 0, (1 << 22) | (1 << 12))
+        struct.pack_into('<I', image, 0x1180, 0x80011b0)
+        image[0x11a0:0x11a6] = b'Guest\0'
+        image[0x11b0:0x11bf] = b'VK_KHR_surface\0'
+        struct.pack_into('<10I', image, 0x1200, 3, 0, 0, 1, 0x8001240, 0, 0, 1, 0x8001280, 0x8001300)
+        struct.pack_into('<6I', image, 0x1240, 2, 0, 0, 2, 1, 0x8001260)
+        struct.pack_into('<f', image, 0x1260, 0.5)
+        struct.pack_into('<I', image, 0x1280, 0x8001290)
+        image[0x1290:0x12a1] = b'VK_KHR_swapchain\0'
+        struct.pack_into('<I', image, 0x1300, 1)
+        struct.pack_into('<4I', image, 0x1580, 31, 0, 0, 1)
+        struct.pack_into('<f', image, 0x1580 + 60, 4.)
+        struct.pack_into('<5I', image, 0x1600, 32, 0, 0, 1, 0x8001640)
+        struct.pack_into('<5I', image, 0x1640, 2, 1, 1, 16, 0x8001680)
+
+    @staticmethod
+    def authored_vulkan_device_calls():
+        return r""".macro call offset
+ldr ip, [r4, #\offset]
+blx ip
+.endm
+push {r4-r8, lr}
+sub sp, sp, #80
+movw r4, #0x1020
+movt r4, #0x800
+movw r0, #0x1100
+movt r0, #0x800
+mov r1, #0
+add r2, sp, #32
+call 0
+cmp r0, #0
+bne bad
+ldr r0, [sp, #32]
+mov r1, #1
+str r1, [sp, #36]
+add r1, sp, #36
+add r2, sp, #40
+call 4
+cmp r0, #0
+bne bad
+ldr r0, [sp, #40]
+movw r1, #0x1200
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #44
+call 8
+cmp r0, #0
+bne bad
+ldr r5, [sp, #44]
+mov r0, r5
+movw r1, #0x1580
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #48
+call 12
+cmp r0, #0
+bne bad
+ldrd r2, r3, [sp, #48]
+movw r0, #0x1680
+movt r0, #0x800
+strd r2, r3, [r0]
+mov r0, r5
+movw r1, #0x1600
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #48
+call 16
+cmp r0, #0
+bne bad
+"""
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_graphics_pipeline_translates_nested_aarch32_structures(self):
+        def data(image):
+            self.authored_vulkan_device(image)
+            # Render pass with one color attachment and matching subpass.
+            struct.pack_into('<9I', image, 0x1400, 38, 0, 0, 1, 0x8001440, 1, 0x8001460, 0, 0)
+            struct.pack_into('<9I', image, 0x1440, 0, 37, 1, 1, 0, 2, 1, 0, 2)
+            struct.pack_into('<10I', image, 0x1460, 0, 0, 0, 0, 1, 0x80014a0, 0, 0, 0, 0)
+            struct.pack_into('<2I', image, 0x14a0, 0, 2)
+            struct.pack_into('<5I', image, 0x14c0, 16, 0, 0, 20, 0x80014e0)
+            struct.pack_into('<5I', image, 0x14e0, 0x07230203, 0x10000, 0, 1, 0)
+            struct.pack_into('<7I', image, 0x16a0, 30, 0, 0, 1, 0x80016e0, 1, 0x8001700)
+            struct.pack_into('<3I', image, 0x1700, 16, 4, 8)
+            # Native Vulkan aligns embedded non-dispatchable handles to eight bytes
+            # on AArch32; the guest record is 96 bytes, not a host sizeof().
+            struct.pack_into('<14I', image, 0x1740, 28, 0, 0x20, 1, 0x80017b0,
+                             0x8001840, 0x80018a0, 0, 0x80018c0, 0x8001920,
+                             0x8001960, 0x8001990, 0x80019f0, 0x8001a60)
+            struct.pack_into('<QQIIQii', image, 0x1778, 0, 0, 0, 0, 0, -1, 0)
+            struct.pack_into('<4IQ2I', image, 0x17b0, 18, 0, 0, 1, 0, 0x8001810, 0x80017e0)
+            struct.pack_into('<4I', image, 0x17e0, 1, 0x80017f0, 4, 0x8001800)
+            struct.pack_into('<3I', image, 0x17f0, 7, 0, 4)
+            struct.pack_into('<I', image, 0x1800, 0x12345678)
+            image[0x1810:0x1815] = b'main\0'
+            struct.pack_into('<7I', image, 0x1840, 19, 0, 0, 1, 0x8001870, 1, 0x8001880)
+            struct.pack_into('<3I', image, 0x1870, 0, 24, 0)
+            struct.pack_into('<4I', image, 0x1880, 0, 0, 103, 0)
+            struct.pack_into('<5I', image, 0x18a0, 20, 0, 0, 3, 0)
+            struct.pack_into('<7I', image, 0x18c0, 22, 0, 0, 1, 0x80018e0, 1, 0x8001900)
+            struct.pack_into('<6f', image, 0x18e0, 0, 0, 640, 480, 0, 1)
+            struct.pack_into('<4i', image, 0x1900, 0, 0, 640, 480)
+            struct.pack_into('<9I4f', image, 0x1920, 23, 0, 0, 0, 0, 0, 0, 0, 0,
+                             0, 0, 0, 1.5)
+            struct.pack_into('<5If3I', image, 0x1960, 24, 0, 0, 1, 0, 0., 0, 0, 0)
+            struct.pack_into('<8I', image, 0x1990, 25, 0, 0, 1, 1, 1, 0, 0)
+            struct.pack_into('<7I4f', image, 0x19f0, 26, 0, 0, 0, 0, 1, 0x8001a20,
+                             0.25, 0, 0, 0)
+            struct.pack_into('<8I', image, 0x1a20, 0, 0, 0, 0, 0, 0, 0, 15)
+            struct.pack_into('<5I', image, 0x1a60, 27, 0, 0, 2, 0x8001a80)
+            struct.pack_into('<2I', image, 0x1a80, 0, 1)
+
+        names = ('vkCreateInstance', 'vkEnumeratePhysicalDevices', 'vkCreateDevice',
+                 'vkCreateSampler', 'vkCreateDescriptorSetLayout', 'vkCreateRenderPass',
+                 'vkCreateShaderModule', 'vkCreatePipelineLayout', 'vkCreateGraphicsPipelines')
+        assembly = self.authored_vulkan_device_calls() + r"""ldrd r2, r3, [sp, #48]
+movw r0, #0x16e0
+movt r0, #0x800
+strd r2, r3, [r0]
+mov r0, r5
+movw r1, #0x1400
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #48
+call 20
+cmp r0, #0
+bne bad
+ldrd r2, r3, [sp, #48]
+movw r0, #0x1780
+movt r0, #0x800
+strd r2, r3, [r0]
+mov r0, r5
+movw r1, #0x14c0
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #48
+call 24
+cmp r0, #0
+bne bad
+ldrd r2, r3, [sp, #48]
+movw r0, #0x17c0
+movt r0, #0x800
+strd r2, r3, [r0]
+mov r0, r5
+movw r1, #0x16a0
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #48
+call 28
+cmp r0, #0
+bne bad
+ldrd r2, r3, [sp, #48]
+movw r0, #0x1778
+movt r0, #0x800
+strd r2, r3, [r0]
+mov r0, #1
+str r0, [sp]
+movw r0, #0x1740
+movt r0, #0x800
+str r0, [sp, #4]
+mov r0, #0
+str r0, [sp, #8]
+add r0, sp, #48
+str r0, [sp, #12]
+mov r0, r5
+mov r1, #0
+mov r2, #0
+mov r3, #0
+call 32
+cmp r0, #0
+bne bad
+ldr r0, [sp, #48]
+movw r1, #0x80
+movt r1, #0xf100
+cmp r0, r1
+blo bad
+ldr r0, [sp, #52]
+cmp r0, #0
+bne bad
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #80
+pop {r4-r8, pc}"""
+        r = self.callback_fixture(names, assembly, mutate=data, extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored Vulkan graphics pipeline created', r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_descriptor_set_tokens_extend_beyond_4096_entries(self):
+        def data(image):
+            self.authored_vulkan_device(image)
+            struct.pack_into('<6I', image, 0x1500, 33, 0, 0, 4100, 1, 0x8001520)
+            struct.pack_into('<2I', image, 0x1520, 1, 4100)
+            struct.pack_into('<IIQII', image, 0x1700, 34, 0, 0, 4100, 0)
+
+        names = ('vkCreateInstance', 'vkEnumeratePhysicalDevices', 'vkCreateDevice',
+                 'vkCreateSampler', 'vkCreateDescriptorSetLayout', 'vkCreateDescriptorPool',
+                 'vkAllocateDescriptorSets')
+        assembly = self.authored_vulkan_device_calls() + r"""ldrd r2, r3, [sp, #48]
+mov r7, r2
+mov r0, r5
+movw r1, #0x1500
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #48
+call 20
+cmp r0, #0
+bne bad
+ldrd r2, r3, [sp, #48]
+movw r0, #0x1708
+movt r0, #0x800
+strd r2, r3, [r0]
+mov r1, #0x200000
+svc #1
+mov r8, r1
+movw r6, #4100
+mov r2, r8
+mov r3, #0
+fill:
+str r7, [r2]
+str r3, [r2, #4]
+add r2, r2, #8
+subs r6, r6, #1
+bne fill
+movw r1, #0x1700
+movt r1, #0x800
+str r8, [r1, #20]
+mov r0, r5
+add r2, r8, #0x10000
+call 24
+cmp r0, #0
+bne bad
+add r0, r8, #0x10000
+ldr r7, [r0]
+movw r1, #32792
+ldr r2, [r0, r1]
+cmp r2, r7
+bls bad
+movw r1, #0
+movt r1, #0xf101
+cmp r2, r1
+blo bad
+movw r1, #32796
+ldr r0, [r0, r1]
+cmp r0, #0
+bne bad
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #80
+pop {r4-r8, pc}"""
+        r = self.callback_fixture(names, assembly, mutate=data, extended=True,
+                                  env=dict(os.environ, ARM32_TEST_MANY_DESCRIPTOR_SETS='1'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored Vulkan descriptor sets allocated count=4100', r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_descriptor_sets_reject_pnext_before_native_call(self):
+        def data(image):
+            struct.pack_into('<IIQII', image, 0x1700, 34, 0x8001800, 0, 1, 0)
+        r = self.callback_fixture('vkAllocateDescriptorSets', '''push {lr}
+mov r0, #0
+movw r1, #0x1700
+movt r1, #0x800
+mov r2, #0
+movw r3, #0x1020
+movt r3, #0x800
+ldr r3, [r3]
+blx r3
+pop {pc}''', mutate=data, extended=True)
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn('descriptor set allocation has unsupported pNext', r.stderr)
+        self.assertNotIn('authored Vulkan descriptor sets allocated', r.stderr)
+
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_glslc_capture_calls_the_original_and_reads_32_bit_results(self):
         def layout(image):
@@ -1048,6 +1333,641 @@ pop {r4, pc}''', mutate=original)
         self.assertIn('ARM32 audio output bridge is unavailable', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_create_instance_converts_guest_structures_and_handle(self):
+        def data(image):
+            struct.pack_into('<8I', image, 0x900, 1, 0, 7, 0x8000940, 0, 0, 1, 0x8000980)
+            struct.pack_into('<7I', image, 0x940, 0, 0, 0x80009a0, 4, 0, 0, (1 << 22) | (1 << 12))
+            struct.pack_into('<I', image, 0x980, 0x80009b0)
+            image[0x9a0:0x9a6] = b'Guest\0'
+            image[0x9b0:0x9bf] = b'VK_KHR_surface\0'
+        r = self.callback_fixture('vkCreateInstance', """push {r4, lr}
+sub sp, sp, #8
+mov r4, #77
+str r4, [sp, #4]
+movw r0, #0x900
+movt r0, #0x800
+mov r1, #0
+mov r2, sp
+movw r3, #0x820
+movt r3, #0x800
+ldr r3, [r3]
+blx r3
+cmp r0, #0
+ldreq r1, [sp, #4]
+cmpeq r1, #77
+ldreq r1, [sp]
+movw r2, #0x10
+movt r2, #0xf100
+cmpeq r1, r2
+moveq r0, #1
+movne r0, #0
+add sp, sp, #8
+pop {r4, pc}""", mutate=data)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored Vulkan instance created', r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_physical_device_uses_arm32_property_layout(self):
+        def data(image):
+            struct.pack_into('<8I', image, 0x1100, 1, 0, 7, 0x8001140, 0, 0, 1, 0x8001180)
+            struct.pack_into('<7I', image, 0x1140, 0, 0, 0x80011a0, 4, 0, 0, (1 << 22) | (1 << 12))
+            struct.pack_into('<I', image, 0x1180, 0x80011b0)
+            image[0x11a0:0x11a6] = b'Guest\0'
+            image[0x11b0:0x11bf] = b'VK_KHR_surface\0'
+            struct.pack_into('<10I', image, 0x1200, 3, 0, 0, 1, 0x8001240, 0, 0, 1, 0x8001280, 0x8001300)
+            struct.pack_into('<6I', image, 0x1240, 2, 0, 0, 2, 1, 0x8001260)
+            struct.pack_into('<f', image, 0x1260, 0.5)
+            struct.pack_into('<I', image, 0x1280, 0x8001290)
+            image[0x1290:0x12a1] = b'VK_KHR_swapchain\0'
+            struct.pack_into('<I', image, 0x1300, 1)
+            struct.pack_into('<6I', image, 0x1400, 33, 0, 0, 3, 1, 0x8001420)
+            struct.pack_into('<2I', image, 0x1420, 6, 7)
+            struct.pack_into('<4I', image, 0x1440, 39, 0, 2, 2)
+            struct.pack_into('<IIQII', image, 0x1460, 40, 0, 0, 0, 2)
+            struct.pack_into('<3I', image, 0x1480, 8, 0, 1)
+            struct.pack_into('<9I', image, 0x1500, 38, 0, 0, 1, 0x8001540, 1, 0x8001580, 0, 0)
+            struct.pack_into('<9I', image, 0x1540, 0, 37, 1, 1, 0, 2, 1, 0, 2)
+            struct.pack_into('<10I', image, 0x1580, 0, 0, 0, 0, 1, 0x80015c0, 0, 0, 0, 0)
+            struct.pack_into('<2I', image, 0x15c0, 0, 2)
+            struct.pack_into('<5I', image, 0x1600, 16, 0, 0, 20, 0x8001640)
+            struct.pack_into('<5I', image, 0x1640, 0x07230203, 0x10000, 0, 1, 0)
+        names = ('vkCreateInstance', 'vkEnumeratePhysicalDevices', 'vkGetPhysicalDeviceProperties',
+                 'vkGetPhysicalDeviceMemoryProperties', 'vkGetPhysicalDeviceQueueFamilyProperties',
+                 'vkGetPhysicalDeviceFeatures', 'vkCreateDevice', 'vkGetDeviceQueue', 'vkCreateDescriptorPool',
+                 'vkCreateCommandPool', 'vkAllocateCommandBuffers', 'vkCreateFence',
+                 'vkWaitForFences', 'vkDestroyFence', 'vkCreateRenderPass', 'vkCreateShaderModule',
+                 'vkDestroyShaderModule', 'vkGetFenceStatus')
+        r = self.callback_fixture(names, """push {r4-r6, lr}
+sub sp, sp, #0x350
+movw r4, #0x1020
+movt r4, #0x800
+movw r0, #0x1100
+movt r0, #0x800
+mov r1, #0
+mov r2, sp
+ldr ip, [r4]
+blx ip
+cmp r0, #0
+bne bad
+ldr r0, [sp]
+mov r6, #1
+str r6, [sp, #4]
+add r1, sp, #4
+add r2, sp, #8
+ldr ip, [r4, #4]
+blx ip
+cmp r0, #0
+bne bad
+ldr r5, [sp, #8]
+mov r0, r5
+add r6, sp, #16
+mov r1, r6
+ldr ip, [r4, #8]
+blx ip
+ldr r0, [r6, #592]
+cmp r0, #5
+ldreq r0, [r6, #596]
+cmpeq r0, #128
+ldreq r0, [r6, #600]
+cmpeq r0, #256
+ldreq r0, [r6, #808]
+cmpeq r0, #1
+bne bad
+mov r0, r5
+mov r1, r6
+ldr ip, [r4, #12]
+blx ip
+ldr r0, [r6, #260]
+cmp r0, #1
+ldreq r0, [r6, #264]
+cmpeq r0, #2
+ldreq r0, [r6, #268]
+cmpeq r0, #1
+bne bad
+mov r0, r5
+add r1, sp, #4
+mov r2, r6
+ldr ip, [r4, #16]
+blx ip
+ldr r0, [r6, #4]
+cmp r0, #1
+ldreq r0, [r6, #20]
+cmpeq r0, #3
+bne bad
+mov r0, r5
+mov r1, r6
+ldr ip, [r4, #20]
+blx ip
+ldr r0, [r6]
+cmp r0, #1
+ldreq r0, [r6, #216]
+cmpeq r0, #1
+bne bad
+mov r0, r5
+movw r1, #0x1200
+movt r1, #0x800
+mov r2, #0
+mov r3, sp
+ldr ip, [r4, #24]
+blx ip
+cmp r0, #0
+bne bad
+ldr r0, [sp]
+mov r1, #2
+mov r2, #0
+add r3, sp, #4
+ldr ip, [r4, #28]
+blx ip
+ldr r0, [sp, #4]
+movw r1, #0x40
+movt r1, #0xf100
+cmp r0, r1
+bne bad
+ldr r0, [sp]
+movw r1, #0x1400
+movt r1, #0x800
+mov r2, #0
+str r1, [sp, #12]
+add r3, sp, #8
+ldr ip, [r4, #32]
+blx ip
+cmp r0, #0
+ldreq r0, [sp, #12]
+cmpeq r0, #0
+ldreq r0, [sp, #8]
+movw r1, #0x50
+movt r1, #0xf100
+cmpeq r0, r1
+bne bad
+ldr r0, [sp]
+movw r1, #0x1440
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #8
+ldr ip, [r4, #36]
+blx ip
+cmp r0, #0
+bne bad
+ldr r0, [sp]
+movw r1, #0x1460
+movt r1, #0x800
+ldrd r2, r3, [sp, #8]
+strd r2, r3, [r1, #8]
+add r2, sp, #8
+ldr ip, [r4, #40]
+blx ip
+cmp r0, #0
+ldreq r0, [sp, #8]
+movw r1, #0x70
+movt r1, #0xf100
+cmpeq r0, r1
+ldreq r0, [sp, #12]
+addeq r1, r1, #0x10
+cmpeq r0, r1
+bne bad
+ldr r5, [sp]
+mov r0, r5
+movw r1, #0x1480
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #8
+ldr ip, [r4, #44]
+blx ip
+cmp r0, #0
+bne bad
+mov r0, r5
+mov r1, #1
+add r2, sp, #8
+mov r3, #1
+sub sp, sp, #8
+mov r6, #2
+str r6, [sp]
+str r1, [sp, #4]
+ldr ip, [r4, #48]
+blx ip
+add sp, sp, #8
+cmp r0, #2
+bne bad
+mov r0, r5
+ldrd r2, r3, [sp, #8]
+ldr ip, [r4, #68]
+blx ip
+cmp r0, #1
+bne bad
+mov r0, r5
+ldrd r2, r3, [sp, #8]
+ldr ip, [r4, #52]
+blx ip
+mov r0, r5
+movw r1, #0x1500
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #8
+ldr ip, [r4, #56]
+blx ip
+cmp r0, #0
+ldreq r1, [sp, #12]
+cmpeq r1, #0
+bne bad
+mov r0, r5
+movw r1, #0x1600
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #8
+ldr ip, [r4, #60]
+blx ip
+cmp r0, #0
+bne bad
+mov r0, r5
+ldrd r2, r3, [sp, #8]
+ldr ip, [r4, #64]
+blx ip
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #0x350
+pop {r4-r6, pc}""", mutate=data, extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+        self.assertIn('authored Vulkan fence destroyed', r.stderr)
+        self.assertIn('authored Vulkan shader module destroyed', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_surface_uses_native_window_and_aapcs_handle_arguments(self):
+        def data(image):
+            struct.pack_into('<8I', image, 0x1100, 1, 0, 7, 0x8001140, 0, 0, 1, 0x8001180)
+            struct.pack_into('<7I', image, 0x1140, 0, 0, 0x80011a0, 4, 0, 0, (1 << 22) | (1 << 12))
+            struct.pack_into('<I', image, 0x1180, 0x80011b0)
+            image[0x11a0:0x11a6] = b'Guest\0'
+            image[0x11b0:0x11bf] = b'VK_KHR_surface\0'
+            struct.pack_into('<4I', image, 0x1200, 1000062000, 0, 0, 0)
+            struct.pack_into('<10I', image, 0x1280, 3, 0, 0, 1, 0x80012c0, 0, 0, 1, 0x80012e4, 0x8001320)
+            struct.pack_into('<6I', image, 0x12c0, 2, 0, 0, 2, 1, 0x80012e0)
+            struct.pack_into('<fI', image, 0x12e0, 0.5, 0x80012f0)
+            image[0x12f0:0x1301] = b'VK_KHR_swapchain\0'
+            struct.pack_into('<I', image, 0x1320, 1)
+            struct.pack_into('<IIIIQ14IQ', image, 0x1450, 1000001000, 0, 0, 0, 0,
+                             2, 37, 0, 1280, 720, 1, 16, 1, 1, 0x80014c0, 1, 1, 2, 1, 0)
+            struct.pack_into('<I', image, 0x14c0, 2)
+            struct.pack_into('<3I', image, 0x1500, 9, 0, 0)
+            struct.pack_into('<4I', image, 0x1540, 31, 0, 0, 1)
+            struct.pack_into('<f', image, 0x1540 + 60, 4.0)
+            struct.pack_into('<5I', image, 0x1590, 32, 0, 0, 1, 0x80015b0)
+            struct.pack_into('<5I', image, 0x15b0, 2, 0, 1, 16, 0x80015d0)
+            struct.pack_into('<IIIIQ11I', image, 0x1600, 15, 0, 0, 0, 0, 1, 37, 0, 0, 0, 0, 1, 0, 1, 0, 1)
+            struct.pack_into('<9I', image, 0x1680, 38, 0, 0, 1, 0x80016c0, 1, 0x8001700, 0, 0)
+            struct.pack_into('<9I', image, 0x16c0, 0, 37, 1, 1, 0, 2, 1, 0, 2)
+            struct.pack_into('<10I', image, 0x1700, 0, 0, 0, 0, 1, 0x8001740, 0, 0, 0, 0)
+            struct.pack_into('<2I', image, 0x1740, 0, 2)
+            struct.pack_into('<IIIIQ5I', image, 0x1780, 37, 0, 0, 0, 0, 1, 0x80017c0, 1280, 720, 1)
+            struct.pack_into('<7I', image, 0x1800, 30, 0, 0, 1, 0x8001840, 1, 0x8001850)
+            struct.pack_into('<3I', image, 0x1850, 16, 4, 8)
+        names = ('vkCreateInstance', 'vkEnumeratePhysicalDevices', '_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE',
+                 '_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE', '_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE',
+                 'vkCreateViSurfaceNN', 'vkGetPhysicalDeviceSurfaceSupportKHR', 'vkGetPhysicalDeviceSurfaceFormatsKHR',
+                 'vkCreateDevice', 'vkCreateSemaphore', 'vkCreateSwapchainKHR', 'vkGetSwapchainImagesKHR',
+                 'vkCreateSampler', 'vkCreateDescriptorSetLayout', 'vkCreateImageView', 'vkDestroyImageView',
+                 'vkCreateRenderPass', 'vkCreateFramebuffer', 'vkCreatePipelineLayout')
+        assembly = r""".macro hostcall offset
+ldr ip, [r4, #\offset]
+blx ip
+.endm
+push {r4-r6, lr}
+sub sp, sp, #40
+movw r4, #0x1020
+movt r4, #0x800
+movw r0, #0x1100
+movt r0, #0x800
+mov r1, #0
+add r2, sp, #8
+hostcall 0
+ldr r0, [sp, #8]
+mov r5, r0
+mov r6, #1
+str r6, [sp, #12]
+add r1, sp, #12
+add r2, sp, #16
+hostcall 4
+ldr r6, [sp, #16]
+add r0, sp, #20
+hostcall 8
+ldr r1, [sp, #20]
+add r0, sp, #20
+hostcall 12
+ldr r1, [sp, #20]
+add r0, sp, #20
+hostcall 16
+movw r1, #0x1200
+movt r1, #0x800
+ldr r0, [sp, #20]
+str r0, [r1, #12]
+mov r0, r5
+mov r2, #0
+add r3, sp, #24
+hostcall 20
+cmp r0, #0
+bne bad
+mov r0, r6
+mov r1, #0
+ldrd r2, r3, [sp, #24]
+add r5, sp, #32
+str r5, [sp]
+hostcall 24
+cmp r0, #0
+ldreq r1, [sp, #32]
+cmpeq r1, #1
+bne bad
+mov r0, r6
+mov r1, #0
+ldrd r2, r3, [sp, #24]
+add r5, sp, #12
+str r5, [sp]
+add r5, sp, #32
+str r5, [sp, #4]
+hostcall 28
+cmp r0, #5
+ldreq r1, [sp, #32]
+cmpeq r1, #37
+bne bad
+mov r0, r6
+movw r1, #0x1280
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #8
+hostcall 32
+cmp r0, #0
+bne bad
+ldr r5, [sp, #8]
+mov r0, r5
+movw r1, #0x1500
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #16
+hostcall 36
+cmp r0, #0
+bne bad
+mov r0, r5
+movw r1, #0x1450
+movt r1, #0x800
+ldrd r2, r3, [sp, #24]
+strd r2, r3, [r1, #16]
+mov r2, #0
+add r3, sp, #16
+hostcall 40
+cmp r0, #0
+bne bad
+mov r0, r5
+ldrd r2, r3, [sp, #16]
+mov r1, #2
+str r1, [sp, #12]
+add r1, sp, #12
+str r1, [sp]
+add r1, sp, #24
+str r1, [sp, #4]
+hostcall 44
+cmp r0, #0
+ldreq r1, [sp, #28]
+cmpeq r1, #0
+ldreq r1, [sp, #36]
+cmpeq r1, #0
+ldreq r1, [sp, #24]
+ldreq r2, [sp, #32]
+subeq r1, r2, r1
+cmpeq r1, #16
+bne bad
+mov r0, r5
+movw r1, #0x1540
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #16
+hostcall 48
+cmp r0, #0
+bne bad
+movw r1, #0x15d0
+movt r1, #0x800
+ldrd r2, r3, [sp, #16]
+strd r2, r3, [r1]
+mov r0, r5
+movw r1, #0x1590
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #16
+hostcall 52
+cmp r0, #0
+bne bad
+movw r1, #0x1840
+movt r1, #0x800
+ldrd r2, r3, [sp, #16]
+strd r2, r3, [r1]
+mov r0, r5
+movw r1, #0x1800
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #16
+hostcall 72
+cmp r0, #0
+bne bad
+mov r0, r5
+movw r1, #0x1600
+movt r1, #0x800
+ldrd r2, r3, [sp, #24]
+strd r2, r3, [r1, #16]
+mov r2, #0
+add r3, sp, #16
+hostcall 56
+cmp r0, #0
+bne bad
+mov r0, r5
+movw r1, #0x1680
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #24
+hostcall 64
+cmp r0, #0
+bne bad
+movw r1, #0x17c0
+movt r1, #0x800
+ldrd r2, r3, [sp, #16]
+strd r2, r3, [r1]
+mov r0, r5
+movw r1, #0x1780
+movt r1, #0x800
+ldrd r2, r3, [sp, #24]
+strd r2, r3, [r1, #16]
+mov r2, #0
+add r3, sp, #24
+hostcall 68
+cmp r0, #0
+bne bad
+mov r0, r5
+ldrd r2, r3, [sp, #16]
+hostcall 60
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #40
+pop {r4-r6, pc}"""
+        r = self.callback_fixture(names, assembly, mutate=data, extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+        self.assertIn('authored Vulkan image view destroyed', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vulkan_buffer_allocation_and_binding_preserve_64_bit_fields(self):
+        def data(image):
+            struct.pack_into('<8I', image, 0x1100, 1, 0, 7, 0x8001140, 0, 0, 1, 0x8001180)
+            struct.pack_into('<7I', image, 0x1140, 0, 0, 0x80011a0, 4, 0, 0, (1 << 22) | (1 << 12))
+            struct.pack_into('<I', image, 0x1180, 0x80011b0)
+            image[0x11a0:0x11a6] = b'Guest\0'
+            image[0x11b0:0x11bf] = b'VK_KHR_surface\0'
+            struct.pack_into('<10I', image, 0x1200, 3, 0, 0, 1, 0x8001240, 0, 0, 1, 0x8001280, 0x8001300)
+            struct.pack_into('<6I', image, 0x1240, 2, 0, 0, 2, 1, 0x8001260)
+            struct.pack_into('<f', image, 0x1260, 0.5)
+            struct.pack_into('<I', image, 0x1280, 0x8001290)
+            image[0x1290:0x12a1] = b'VK_KHR_swapchain\0'
+            struct.pack_into('<I', image, 0x1300, 1)
+            struct.pack_into('<IIIIQ4I', image, 0x1400, 12, 0, 0, 0, 0x100000004, 128, 0, 0, 0)
+            struct.pack_into('<IIQI', image, 0x1440, 5, 0, 0x200000000, 1)
+        names = ('vkCreateInstance', 'vkEnumeratePhysicalDevices', 'vkCreateDevice', 'vkCreateBuffer',
+                 'vkGetBufferMemoryRequirements', 'vkAllocateMemory', 'vkBindBufferMemory',
+                 'vkMapMemory', 'vkUnmapMemory')
+        assembly = r""".macro hostcall offset
+ldr ip, [r4, #\offset]
+blx ip
+.endm
+push {r4-r6, lr}
+sub sp, sp, #64
+movw r4, #0x1020
+movt r4, #0x800
+movw r0, #0x1100
+movt r0, #0x800
+mov r1, #0
+add r2, sp, #16
+hostcall 0
+ldr r0, [sp, #16]
+mov r6, #1
+str r6, [sp, #20]
+add r1, sp, #20
+add r2, sp, #24
+hostcall 4
+ldr r0, [sp, #24]
+movw r1, #0x1200
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #16
+hostcall 8
+ldr r5, [sp, #16]
+mov r0, r5
+movw r1, #0x1400
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #24
+hostcall 12
+cmp r0, #0
+bne bad
+mov r0, r5
+ldrd r2, r3, [sp, #24]
+add r6, sp, #40
+str r6, [sp]
+hostcall 16
+ldr r0, [r6]
+cmp r0, #256
+ldreq r0, [r6, #4]
+cmpeq r0, #1
+ldreq r0, [r6, #16]
+cmpeq r0, #6
+bne bad
+mov r0, r5
+movw r1, #0x1440
+movt r1, #0x800
+mov r2, #0
+add r3, sp, #32
+hostcall 20
+cmp r0, #0
+bne bad
+ldrd r0, r1, [sp, #32]
+strd r0, r1, [sp]
+ldrd r0, r1, [r6]
+strd r0, r1, [sp, #8]
+mov r0, r5
+ldrd r2, r3, [sp, #24]
+hostcall 24
+cmp r0, #0
+bne bad
+ldrd r0, r1, [r6]
+strd r0, r1, [sp]
+mov r0, #16
+mov r1, #0
+strd r0, r1, [sp, #8]
+str r1, [sp, #16]
+add r1, sp, #24
+str r1, [sp, #20]
+mov r0, r5
+ldrd r2, r3, [sp, #32]
+hostcall 28
+cmp r0, #0
+bne bad
+ldr r1, [sp, #24]
+ldrb r0, [r1]
+cmp r0, #0x42
+bne bad
+mov r0, #0x77
+strb r0, [r1, #15]
+mov r0, r5
+ldrd r2, r3, [sp, #32]
+hostcall 32
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #64
+pop {r4-r6, pc}"""
+        r = self.callback_fixture(names, assembly, mutate=data, extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+        self.assertIn('authored Vulkan shared memory write observed', r.stderr)
+
+        for old, new in (
+            ('strb r0, [r1, #15]', 'strb r0, [r1, #16]'),
+            ('hostcall 32\nmov r0, #1', 'hostcall 32\nldr r1, [sp, #24]\nldrb r0, [r1]'),
+        ):
+            with self.subTest(guest_instruction=new):
+                r = self.callback_fixture(names, assembly.replace(old, new), mutate=data, extended=True,
+                                          env=dict(os.environ, DM_ARM32_DIRECT_MEMORY='1'))
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertRegex(r.stderr, 'invalid guest write|unmapped guest read')
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_vibration_info_writes_both_guest_fields(self):
+        name = '_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE'
+        r = self.callback_fixture(name, """push {lr}
+sub sp, sp, #12
+mov r0, sp
+add r1, sp, #8
+movw r2, #0x301
+str r2, [r1]
+movw r3, #0x820
+movt r3, #0x800
+ldr r3, [r3]
+blx r3
+ldr r1, [sp]
+cmp r1, #1
+ldreq r1, [sp, #4]
+cmpeq r1, #2
+moveq r0, #1
+movne r0, #0
+add sp, sp, #12
+pop {pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_vibration_batch_converts_both_guest_arrays(self):
         r = self.callback_fixture('_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi', '''push {lr}
 movw r0, #0x880
@@ -1211,6 +2131,50 @@ add sp, sp, #112
 pop {{r4, pc}}''')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('returned r0=0xb9', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_hid_handheld_and_single_joy_states_preserve_0x28_guest_bytes(self):
+        for state in ('NpadHandheldState', 'NpadJoyLeftState', 'NpadJoyRightState'):
+            with self.subTest(state=state):
+                name = f'_ZN2nn3hid12GetNpadStateEPNS0_{len(state)}{state}ERKj'
+                r = self.callback_fixture(name, '''push {r4-r8, lr}
+sub sp, sp, #64
+mov r0, #7
+str r0, [sp]
+mov r5, #0xa5
+strb r5, [sp, #48]
+add r0, sp, #8
+mov r1, sp
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+add r4, sp, #8
+mov r6, #0
+loop:
+ldrb r7, [r4, r6]
+eor r8, r6, #0x5a
+cmp r7, r8
+bne bad
+add r6, r6, #1
+cmp r6, #40
+bne loop
+ldrb r7, [sp, #48]
+cmp r7, #0xa5
+bne bad
+ldr r7, [sp]
+cmp r7, #7
+bne bad
+mov r0, #42
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #64
+pop {r4-r8, pc}''')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('authored handheld controller state wrote 0x28 bytes', r.stderr)
+                self.assertIn('returned r0=0x2a', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_hid_swap_receives_two_guest_references(self):
@@ -2675,6 +3639,64 @@ pop {{r4, pc}}''')
                     self.assertIn(f'returned r0=0x{expected:x}', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_offline_web_event_pointer_and_message_size(self):
+        r = self.callback_fixture([
+            '_ZN2nn3web17OfflineWebSession5StartEPPNS_2os15SystemEventTypeERKNS0_22ShowOfflineHtmlPageArgE',
+            '_ZN2nn3web17OfflineWebSession24TryReceiveContentMessageEPjPcj',
+        ], """push {r4, r5, lr}
+sub sp, sp, #0x2000
+sub sp, sp, #32
+mov r0, #0x44
+str r0, [sp]
+mov r0, #0x55
+str r0, [sp, #32]
+mov r0, #0x77
+str r0, [sp, #8]
+mov r0, sp
+add r1, sp, #4
+add r2, sp, #32
+movw r4, #0x1020
+movt r4, #0x800
+ldr ip, [r4]
+blx ip
+cmp r0, #0
+bne bad
+ldr r5, [sp, #4]
+ldr r0, [r5]
+cmp r0, #0x66
+bne bad
+mov r0, sp
+add r1, sp, #4
+add r2, sp, #12
+mov r3, #4
+ldr ip, [r4, #4]
+blx ip
+cmp r0, #1
+bne bad
+ldr r0, [sp, #4]
+cmp r0, #3
+bne bad
+ldr r0, [sp, #8]
+cmp r0, #0x77
+bne bad
+ldr r0, [sp, #12]
+movw r1, #0x6261
+movt r1, #0x63
+cmp r0, r1
+bne bad
+mov r0, #42
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #32
+add sp, sp, #0x2000
+pop {r4, r5, pc}""", extended=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored web start event passed', r.stderr)
+        self.assertIn('returned r0=0x2a', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_aggregate_language_result_uses_hidden_output_pointer(self):
         r = self.callback_fixture('_ZN2nn2oe18GetDesiredLanguageEv',
             'push {lr}\nsub sp, sp, #16\nmov r0, #37\nstr r0, [sp, #8]\nmov r0, sp\n'
@@ -2929,6 +3951,136 @@ pop {{r4, pc}}''', mutate=data)
                 r = self.callback_fixture(name, 'push {lr}\nmov r0, #1\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('authored CPU boost invoked', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_disable_recording_uses_the_native_policy(self):
+        r = self.callback_fixture('_ZN2nn2oe16DisableRecordingEv')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored recording policy invoked', r.stderr)
+        self.assertIn('returned r0=0x7', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_launch_parameter_writes_only_the_arm32_size_on_success(self):
+        assembly = """push {r4, lr}
+sub sp, sp, #8
+mov r4, #99
+str r4, [sp]
+str r4, [sp, #4]
+mov r0, sp
+add r1, sp, #4
+mov r2, #4
+movw r3, #0x820
+movt r3, #0x800
+ldr r3, [r3]
+blx r3
+ldr r1, [sp]
+ldr r2, [sp, #4]
+mov r4, #0
+cmp r0, #1
+bne empty
+cmp r1, #16
+bne done
+movw r3, #0x6574
+movt r3, #0x7473
+cmp r2, r3
+moveq r4, #1
+b done
+empty:
+cmp r0, #0
+bne done
+cmp r1, #99
+cmpeq r2, #99
+moveq r4, #2
+done:
+mov r0, r4
+add sp, sp, #8
+pop {r4, pc}"""
+        name = '_ZN2nn2oe21TryPopLaunchParameterEPjPvj'
+        r = self.callback_fixture(name, assembly)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+        r = self.callback_fixture(name, assembly, env=dict(os.environ, ARM32_TEST_NO_LAUNCH_PARAM='1'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x2', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_oe_execute_program_passes_guest_index_bytes_and_32_bit_size(self):
+        def data(image):
+            image[0x900:0x908] = b'GALAXY\x00\x42'
+        r = self.callback_fixture('_ZN2nn2oe14ExecuteProgramEiPKvj', '''push {lr}
+mov r0, #7
+rsb r0, r0, #0
+movw r1, #0x900
+movt r1, #0x800
+mov r2, #8
+movw ip, #0x820
+movt ip, #0x800
+ldr ip, [ip]
+blx ip
+pop {pc}''', mutate=data)
+        # The authored native callback intentionally returns; a real program
+        # handoff never resumes its guest caller.
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored ExecuteProgram index=-7 bytes=8 passed', r.stderr)
+        self.assertIn('ARM32 ExecuteProgram returned unexpectedly', r.stderr)
+        self.assertNotIn('guest ABI mismatch', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_popped_open_users_keep_guest_stride_and_session_token(self):
+        r = self.callback_fixture(('_ZN2nn7account12PopOpenUsersEPiPNS0_10UserHandleEi',
+                                   '_ZN2nn7account9CloseUserERKNS0_10UserHandleE'), """push {r4, lr}
+sub sp, sp, #56
+mov r0, sp
+add r1, sp, #8
+mov r2, #2
+movw r4, #0x820
+movt r4, #0x800
+ldr ip, [r4]
+blx ip
+ldr r0, [sp]
+cmp r0, #2
+bne bad
+ldrb r0, [sp, #32]
+cmp r0, #0x99
+bne bad
+add r0, sp, #8
+ldr ip, [r4, #4]
+blx ip
+mov r0, #1
+b done
+bad:
+mov r0, #0
+done:
+add sp, sp, #56
+pop {r4, pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored account close passed', r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_account_nickname_passes_uid_and_terminates_output(self):
+        r = self.callback_fixture('_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE', """push {lr}
+sub sp, sp, #60
+mov r0, sp
+add r1, sp, #40
+mov r2, #0x77
+strb r2, [r1, #15]
+strb r2, [r0, #32]
+movw r3, #0x820
+movt r3, #0x800
+ldr r3, [r3]
+blx r3
+cmp r0, #0
+ldrbeq r1, [sp, #31]
+cmpeq r1, #0x50
+ldrbeq r1, [sp, #32]
+cmpeq r1, #0
+moveq r0, #1
+movne r0, #0
+add sp, sp, #60
+pop {pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('returned r0=0x1', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_inactivity_extension_uses_the_native_policy(self):

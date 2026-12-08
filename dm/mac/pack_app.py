@@ -464,6 +464,33 @@ def copy_runtime(python, sources, destination):
         shutil.copy(source, copy_path)
 
 
+def program_inputs(row):
+    """The original six columns name a native child; optional ARM32 metadata
+    sets only that child's execution environment (never the launcher's)."""
+    parts = row.split('\t')
+    if len(parts) < 6: raise SystemExit('--program needs six tab-separated fields')
+    n, patched, romfs, msl, tables, html, *extra = parts
+    if not re.fullmatch(r'[1-9][0-9]*', n) or int(n) > 4095: raise SystemExit(f'invalid --program index: {n}')
+    arch = extra.pop(0) if extra else 'aarch64'
+    if arch not in ('aarch64', 'arm32'): raise SystemExit(f'invalid --program architecture: {arch}')
+    if extra and arch != 'arm32': raise SystemExit('--program runtime settings require an ARM32 child')
+    runtime = {}
+    for setting in extra:
+        k, eq, v = setting.partition('=')
+        # The table's other fields and shared save/environment keys are owned
+        # by the packer. Accept only execution switches from runtime_env().
+        allowed = (re.fullmatch(r'DM_ARM32_[A-Z0-9_]+', k) and k != 'DM_ARM32_VALIDATE_ONLY' or
+                   k in ('DM_ARM32', 'DM_NVN_SUB_STREAM_READY', 'DM_NVN_SUB_WALL_ONLY', 'DM_NVN_SUB_STREAM',
+                         'DM_PSO_PREPARE', 'DM_LOCAL_QUEUE_BATCH', 'DM_LOCAL_QUEUE_BATCH_US', 'DM_NVN_BARRIER'))
+        if not eq or not allowed or not v or k in runtime or any(c in v for c in '\r\n\0@'):
+            raise SystemExit(f'invalid --program runtime setting: {k}')
+        runtime[k] = v
+    if arch == 'arm32':
+        if runtime.get('DM_ARM32', '1') != '1': raise SystemExit('ARM32 child requires DM_ARM32=1')
+        runtime['DM_ARM32'] = '1'
+    return n, patched, romfs, msl, tables, html, arch == 'arm32', runtime
+
+
 def pack(a):
     out = Path(a.out).resolve()
     if out.suffix != '.app': raise SystemExit(f'the output must end in .app: {out}')
@@ -504,14 +531,17 @@ def pack(a):
                 raise SystemExit('the bundled shader compiler requires game.tsv and shader_facts.tsv')
             tables += runtime_tables
             files += runtime_tables + runtime
-        # --program: the other programs of a game of several programs (index, rewritten modules, RomFS, shader libraries, tables, offline pages; tab-separated), which go in beside the first's as one app
+        # --program: the other programs of a game of several programs, optionally with ARM32 execution metadata.
         programs = []
+        seen_programs = set()
         for row in a.program or []:
-            n, patched, prom, pmsl, ptab, phtml = row.split('\t')
-            pa = argparse.Namespace(**{**vars(a), 'patched': patched, 'romfs': prom, 'msl': pmsl, 'tables': ptab, 'pso': None, 'pso_pairs': None, 'aoc': None, 'marker': None})
+            n, patched, prom, pmsl, ptab, phtml, parm32, runtime_env = program_inputs(row)
+            if n in seen_programs: raise SystemExit(f'duplicate --program index: {n}')
+            seen_programs.add(n)
+            pa = argparse.Namespace(**{**vars(a), 'patched': patched, 'romfs': prom, 'msl': pmsl, 'tables': ptab, 'pso': None, 'pso_pairs': None, 'aoc': None, 'marker': None, 'arm32': parm32})
             pmods, pmsls, _, ptables, _, _, pfiles = selected_inputs(pa)
             pgls = supplemental_gl(pmsl, ptab)
-            programs.append((n, Path(prom), pmsl, Path(phtml), pmods, pmsls, ptables, pgls)); files += pfiles + pgls
+            programs.append((n, Path(prom), pmsl, Path(phtml), pmods, pmsls, ptables, pgls, runtime_env)); files += pfiles + pgls
         clang = Path(run(['xcrun', '--find', 'clang']).strip()).resolve()
         swiftc = Path(run(['xcrun', '--find', 'swiftc']).strip())   # not resolved: the driver is a link to swift-frontend, which acts by its name
         sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path']).strip()).resolve()
@@ -598,13 +628,13 @@ def pack(a):
             if msls: copy_msl(msl, msls, d / msl_name, clone['msl'])
             if whole: read[str(image)] = whole.result()
         if gls: copy_msl(gls[0].parent, gls, d / 'gl', clone['gl'])
-        for n, _, pmsl, _, _, pmsls, _, pgls in programs:
+        for n, _, pmsl, _, _, pmsls, _, pgls, _ in programs:
             program_dir = d / f'p{n}'
             program_dir.mkdir()
             if pmsls: copy_msl(pmsl, pmsls, program_dir / shader_lib.name_of(pmsl), can_clone(pmsls[0], res))
             if pgls: copy_msl(pgls[0].parent, pgls, program_dir / 'gl', can_clone(pgls[0], res))
     lib_code = [digest(Path(shader_lib.__file__)), digest(Path(rfs.__file__))]   # what writes a chain library's one file
-    program_lib_keys = [(n, shader_lib.name_of(pmsl), [took[str(p)] for p in pmsls + pgls]) for n, _, pmsl, _, _, pmsls, _, pgls in programs]
+    program_lib_keys = [(n, shader_lib.name_of(pmsl), [took[str(p)] for p in pmsls + pgls]) for n, _, pmsl, _, _, pmsls, _, pgls, _ in programs]
     place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_name, [took[str(p)] for p in msls + gls], program_lib_keys], fill_msl)
     if aoc: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
     if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
@@ -623,7 +653,7 @@ def pack(a):
                           (['DM_NVN_SHMAP=@R@/dm/shader_map.tsv'] if (dm / 'shader_map.tsv').is_file() else []) +
                           ([f'DM_PSO_BUNDLE={bundle_ref("PipelineArchive", "pso")}'] if pso else []) +
                           (['DM_HTML=@R@/html'] if has_html else []))]
-        for n, prom, pmsl, phtml, pmods, _, ptables, _ in programs:
+        for n, prom, pmsl, phtml, pmods, _, ptables, _, runtime_env in programs:
             pdm, ptop = dm / f'p{n}', f'p{n}/{"romfs.img" if prom.is_file() else "romfs"}'
             pdm.mkdir(parents=True); copy(pmods, pdm, can_clone(pmods[0], res)); copy(ptables, pdm, False)
             place(f'GameData{n}', ptop, f'program {n} game files', inventory(prom), lambda d, prom=prom: copy([prom], d, can_clone(prom, res)))
@@ -633,7 +663,7 @@ def pack(a):
                                    f'DM_ROMFS={bundle_ref(f"GameData{n}", ptop)}', f'DM_MSL_DIR={bundle_ref("ShaderLibraries", f"msl/p{n}")}'] +
                                   ([f'DM_NVN_SHMAP=@R@/dm/p{n}/shader_map.tsv'] if (pdm / 'shader_map.tsv').is_file() else []) +
                                   ([f'DM_HTML=@R@/p{n}/html'] if has_phtml else []) +
-                                  [f'DM_PROGRAM={n}']))
+                                  [f'DM_PROGRAM={n}', *(f'{k}={v}' for k, v in runtime_env.items())]))
         (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
     info = info_plist(a, minos, icon)
     info['DMModuleFiles'] = [p.name for p in mods]
@@ -681,7 +711,7 @@ def parse(argv):
     ap.add_argument('--pso', help='the pipeline archive made offline for this Mac (pso_offline.py --platform macos output: <arch>.mtl4a, prebuilt.tsv)')
     ap.add_argument('--pso-pairs', help='pso_pairs.tsv for a profile that has none (the shader split\'s copy)')
     ap.add_argument('--html', help='the offline HTML pages (nx_extract --html; Resources/html, handed to the host as DM_HTML)')
-    ap.add_argument('--program', action='append', help='another program of a game of several programs: index, rewritten modules, RomFS, Mac shader libraries, tables, offline pages (tab-separated)')
+    ap.add_argument('--program', action='append', help='another program: index, modules, RomFS, Mac shader libraries, tables, offline pages, optionally arm32 and runtime KEY=VALUE fields (tab-separated)')
     ap.add_argument('--control-nacp', help='the game\'s control data (control.nacp; Resources/control.nacp, handed to the host as DM_CONTROL_NACP)')
     ap.add_argument('--env-file', help='environment switches baked in (Resources/dm/env.txt)')
     ap.add_argument('--settings', help='the game\'s launcher settings (dm/games/settings.py output; Resources/dm/launcher.json, which the Mac front end reads)')

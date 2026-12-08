@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/mac'))
 import game as gamemod   # noqa: E402
 import pack_app   # noqa: E402
+import profile_guess   # noqa: E402
 
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 assert spec and spec.loader
@@ -192,7 +193,7 @@ class EndToEndBuildOrder(unittest.TestCase):
         os.environ.pop('DM_GAMES_DIR', None)
         os.environ.pop('DM_GAMES_FIRST', None)
 
-    def run_provisional_collection(self, platform: str, *, capture=False):
+    def run_provisional_collection(self, platform: str, *, capture=False, arm32_child=False):
         events = []
         fam = {'base': self.nsps / 'base.nsp', 'base_version': 0, 'updates': [], 'dlc': []}
         profile_root = self.nsps / f'{APP:016X}_build' / 'profile'
@@ -219,6 +220,10 @@ class EndToEndBuildOrder(unittest.TestCase):
 
         def fake_mac_host(py, repo, work, env, logs, g, **kw):
             events.append(('mac_host', g.id, g.get('programs', ''), env.get('DM_GAMES_DIR', '')))
+            if arm32_child:
+                self.assertEqual(kw['arm32_deps'], self.tmp / 'deps')
+                self.assertEqual(kw['arm32_programs'], {6: self.nsps / f'{APP + 6:016X}_build/patched_v0-arm32'})
+                self.assertIsNone(kw['arm32_modules'])
             host = work / 'tools/dmhost'
             host.parent.mkdir(parents=True, exist_ok=True)
             host.write_bytes(b'host')
@@ -229,6 +234,10 @@ class EndToEndBuildOrder(unittest.TestCase):
         def fake_mac_app(py, repo, out, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, *rest, **kw):
             programs = rest[9]
             events.append(('mac_app', g.id, sorted(programs)))
+            if arm32_child:
+                self.assertTrue(programs[6]['arm32'])
+                self.assertEqual(programs[6]['runtime_env']['DM_ARM32'], '1')
+                self.assertFalse(kw['arm32'])
             out.mkdir(parents=True, exist_ok=True)
 
         def fake_build_ipa(cmd, log, env=None, **kw):
@@ -244,15 +253,23 @@ class EndToEndBuildOrder(unittest.TestCase):
             (patched / 'main.patched.bin').write_bytes(b'code')
             return g
 
+        def fake_translate(py, repo, exefs, work, deps, patched, env, logs):
+            self.assertEqual(deps, self.tmp / 'deps')
+            events.append(('translate_arm32', exefs.parent.parent.parent.name))
+            patched.mkdir(parents=True, exist_ok=True)
+            (patched / 'main.a32obj').write_bytes(b'code')
+
         def fake_vk_shaders(py, repo, roots, sh, env, logs, g, mac=False, provisional=False, dlc_roms=()):
             (sh / 'vk').mkdir(parents=True, exist_ok=True)
             (sh / 'vk/k.metallib').write_bytes(b'lib')
             return sh
 
-        def fake_capture(repo, game, patched, work, env, logs, g, api):
+        def fake_capture(repo, game, patched, work, env, logs, g, api, **kw):
             programs = env.get('DM_PROGRAMS')
             rows = Path(programs).read_text().splitlines() if programs else []
             events.append(('capture', g.id, rows))
+            if arm32_child:
+                self.assertEqual(kw.get('arm32_deps'), self.tmp / 'deps' if g.id == f'{APP + 6:016X}' else None)
             return game / 'vk_capture'
 
         args = nsp.parse_args([str(self.nsps), '-k', str(self.keys), '--platform', platform, '--no-heap-check', '--app-name', 'ACA Vol.9'])
@@ -269,7 +286,7 @@ class EndToEndBuildOrder(unittest.TestCase):
                 ('check_prereqs', {}), ('find_nx_extract', {'return_value': Path('/bin/true')}),
                 ('extract', {'side_effect': fake_extract}), ('extract_html', {}), ('check_formats', {}),
                 ('check_versions_aarch64', {}), ('free_gb', {'return_value': 100}),
-                ('build_sources', {'return_value': {'graphics': ('vulkan', 'test'), 'vk_capture': (capture, '')}}),
+                ('build_sources', {'return_value': {'graphics': ('vulkan', 'test'), 'vk_capture': (capture, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}}),
                 ('rewrite', {'side_effect': fake_rewrite}), ('chain_header', {}), ('uses_jit', {'return_value': False}),
                 ('build_vk_shaders', {'side_effect': fake_vk_shaders}), ('capture_shaders', {'side_effect': fake_capture}),
                 ('discover_sibling_programs', {'side_effect': fake_discover}),
@@ -278,6 +295,11 @@ class EndToEndBuildOrder(unittest.TestCase):
             )
             for attr, kw in patches:
                 stack.enter_context(mock.patch.object(nsp, attr, **kw))
+            if arm32_child:
+                deps = self.tmp / 'deps'; deps.mkdir()
+                stack.enter_context(mock.patch.dict(os.environ, {'DM_ARM32_DEPS': str(deps)}))
+                stack.enter_context(mock.patch.object(profile_guess, 'aarch64', side_effect=lambda p: f'{APP + 6:016X}_build' not in str(p)))
+                stack.enter_context(mock.patch.object(nsp, 'translate_arm32', side_effect=fake_translate))
             stack.enter_context(mock.patch.object(nsp.PROG, 'say', side_effect=said.append))
             nsp.main(args)
         return events, said, profile_root
@@ -294,6 +316,14 @@ class EndToEndBuildOrder(unittest.TestCase):
         ])
         self.assertIn(('mac_app', f'{APP:016X}', [6]), events)
         self.assertEqual(names.count('mac_host'), 1)
+
+    def test_mac_app_builds_arm32_child_before_combined_host(self):
+        events, _, profile_root = self.run_provisional_collection('mac-app', capture=True, arm32_child=True)
+        names = [e[0] for e in events]
+        self.assertIn('translate_arm32', names)
+        self.assertLess(names.index('translate_arm32'), names.index('mac_host'))
+        self.assertIn(('mac_host', f'{APP:016X}', f'6={APP + 6:016X}', str(profile_root)), events)
+        self.assertIn(('mac_app', f'{APP:016X}', [6]), events)
 
     def test_mac_dev_builds_children_before_host_and_writes_programs_tsv(self):
         events, said, profile_root = self.run_provisional_collection('mac')

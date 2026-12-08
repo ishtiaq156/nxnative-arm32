@@ -2675,7 +2675,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     return out
 
 
-def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None):
+def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None, *, arm32_deps=None):
     """Shaders no game file holds, made at run time: a Vulkan game without SPIR-V files (Super Mario Galaxy: Hagi's GX shaders, from its pipeline database) or an OpenGL game whose GLSL is put
     together at run time (Balatro: LÖVE adds its header and its built-in code to each of the game's shader files, in Lua). The game boots in the Mac host (headless and silent, starting with
     no packed shader library) with DM_VK_CAPTURE or DM_GL_CAPTURE. GL compiles any missing stage before handing control back to the game. Both save the sources to <version dir>/vk_capture
@@ -2688,13 +2688,20 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
         say(f'reusing the captured run-time shaders: {out}'); PROG.end('reused'); return out
     if api == 'gl': require_glslang(env)
     PROG.set(step='building the Mac host')
-    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    host = (build_mac_arm32_host(repo, work, env, logs, g, arm32_deps) if arm32_deps is not None
+            else build_mac_host(repo, work / 'tools/dmhost', env, logs, g))
     cap, rd, log = d / f'{api}_capture.partial', work / f'tmp/{api}_run', logs / f'{api}_capture.log'
     rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(msl or rd / 'msl'), **{C['env']: str(cap)})
     if api == 'vk' and (route := g.get('vk_capture_route', '')): henv['DM_KEYS'] = route
+    if arm32_deps is not None:
+        # ARM32 captures use the translated modules and a fresh, silent, headless run.
+        # Input-driven coverage is not supported by this path yet.
+        henv.update(DM_ARM32='1', DM_KEYS='', DM_AUDIO='0')
+        for setting in ('DM_ARM32_VALIDATE_ONLY', 'DM_WINDOW', 'DM_CTL', 'DM_KBD'):
+            henv.pop(setting, None)
     if msl: henv['DM_NVN_SHMAP'] = str(g.table('shader_map.tsv'))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)
@@ -2718,6 +2725,8 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
         if pending and not want: raise BuildError(f'GL capture stopped during shader compilation (host output: {log})')
         for p in pending: p.unlink()
     if rc is not None and not (want and got >= want): host_stopped(log, rc, time.time() - t0)
+    if arm32_deps is not None and rc is not None and not (want and got >= want):
+        raise BuildError(f'ARM32 {api} shader capture stopped before completion (exit {rc}; host output: {log})')
     if not got or (want and not got >= want):
         PROG.end(ok=False)
         PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=40)).rstrip('\n'))
@@ -3770,17 +3779,20 @@ def build_mac_arm32_host(repo, work, env, logs, g, arm32_deps):
     return host
 
 
-def mac_host(py, repo, work, env, logs, g, *, arm32_modules=None, arm32_deps=None):
+def mac_host(py, repo, work, env, logs, g, *, arm32_modules=None, arm32_deps=None, arm32_programs=None):
     """The stage "Mac host" of a Mac-only build or a Mac app (PLATFORM 'mac', 'mac-app'): the Mac host for the profile (build_mac_host, into <id>_build/tools/dmhost, where the run-time captures
     build it too; DM_GAMES_DIR / DM_GAMES_FIRST in env pick a provisional or derived profile) and the button-icon font the host gives a game for the Nintendo extension shared font
     and the shared-font stand-ins (make_shared_fonts.py: one per type, into <id>_build/font, made again when the tools or the source font changed). Returns (host, font folder)"""
     PROG.stage('Mac host', step='building')
-    if arm32_modules is None:
+    if arm32_modules is None and not arm32_programs:
         host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     else:
         host = build_mac_arm32_host(repo, work, env, logs, g, arm32_deps)
         PROG.set(step='validating ARM32 modules')
-        run([host, arm32_modules], logs / 'validate_arm32.log', env=dict(env, DM_ARM32='1', DM_ARM32_VALIDATE_ONLY='1'))
+        if arm32_modules is not None:
+            run([host, arm32_modules], logs / 'validate_arm32.log', env=dict(env, DM_ARM32='1', DM_ARM32_VALIDATE_ONLY='1'))
+        for n, modules in (arm32_programs or {}).items():
+            run([host, modules], logs / f'validate_arm32_p{n}.log', env=dict(env, DM_PROGRAM=str(n), DM_ARM32='1', DM_ARM32_VALIDATE_ONLY='1'))
     PROG.set(step='shared fonts')
     font, kf = work / 'font', work / 'font.key'
     src = Path(os.environ.get('STD_FONT') or '/System/Library/Fonts/Supplemental/Arial Unicode.ttf')
@@ -3842,10 +3854,10 @@ def merge_games_dir(env, dirs):
 
 
 def finalize_provisional_programs(g, runs, provisional):
-    """Record discovered AArch64 sibling programs in program 0's provisional game.tsv before building the combined multi-program host."""
+    """Record discovered sibling programs in program 0's provisional game.tsv before building the combined multi-program host."""
     if not (provisional and runs) or g.get('programs', ''): return g
     val = ' '.join(f'{n}={runs[n].get("profile") or format(runs[n]["tid"], "016X")}' for n in sorted(runs))
-    g = set_keys(g, {'programs': (val, 'discovered AArch64 programs of this multi-program application')}, 'Programs')
+    g = set_keys(g, {'programs': (val, 'discovered programs of this multi-program application')}, 'Programs')
     say(f'provisional profile programs: {val}')
     return g
 
@@ -4003,7 +4015,11 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
                    ('--env-file', Path(os.path.expanduser(env_file)).resolve() if env_file else None), ('--settings', settings), ('--runtime-python', runtime_python),
                    ('--control-nacp', next((p for p in (control, game / 'control.nacp') if p and Path(p).is_file()), None))):
         if v: cmd += [opt, v]
-    for n, r in (programs or {}).items(): cmd += ['--program', f'{n}\t{r["patched"]}\t{r["romfs"]}\t{r["msl"]}\t{r["tables"]}\t{r["html"]}']
+    for n, r in (programs or {}).items():
+        row = [str(n), *(str(r[k]) for k in ('patched', 'romfs', 'msl', 'tables', 'html'))]
+        if r.get('arm32'):
+            row += ['arm32', *(f'{k}={v}' for k, v in r['runtime_env'].items())]
+        cmd += ['--program', '\t'.join(row)]
     if (game / 'html').is_dir(): cmd += ['--html', game / 'html']
     unchanged = False
     def line(ln):
@@ -4489,7 +4505,7 @@ def _main(args, cleanup):
             if root: survey_options['home'] = root
             if args.package or PACKAGE: survey_options['version'] = args.package or PACKAGE
             if getattr(args, 'in_programs', None) is not None and not (args.survey_only or SURVEY_ONLY):
-                survey_options['combined_child'] = True
+                survey_options['combined_child'] = not mac_pack
             facts = survey(nsp_dir, app, fam, keys, repo, py, env, **survey_options)
             if args.survey_only or SURVEY_ONLY: return
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
@@ -4578,7 +4594,7 @@ def _main(args, cleanup):
         say(f'{prefix}provisional game profile: values guessed from the survey, the game may not boot; bring it up per docs/agents after packing')
     arm32_deps = None
     if arm32:
-        if not mac_pack or getattr(args, 'in_programs', None) is not None:
+        if not mac_pack:
             check_aarch64(dirs[pkg_ver] / 'ExeFS', f'{app:016X} {pkg_ver}', '; select the program with --program for a separate app')
         if uses_jit(dirs[pkg_ver] / 'ExeFS'):
             raise BuildError('this ARM32 program imports a JIT plugin that the ARM32 builder does not yet support')
@@ -4635,7 +4651,7 @@ def _main(args, cleanup):
     glcap = gfx == 'gl' and not src.get('gl_fixed', (False,))[0] and (src['gl_capture'][0] or bool(gl_want))
     nvn_gl = gfx == 'nvn' and bool(gl_want)   # NVN presents, with run-time GLSL for a second renderer in the same program
     uedec = gfx == 'nvn' and src['ue_decode'][0]   # Unreal Engine shaders, Oodle-compressed in the paks' shader code archives, decoded in the Mac host (decode_ue_shaders)
-    if arm32 and (vkcap or glcap or nvn_gl or uedec or src['oodle_packs'][0] or src['ue_legacy'][0]):
+    if arm32 and (glcap or nvn_gl or uedec or src['oodle_packs'][0] or src['ue_legacy'][0]):
         raise BuildError('this ARM32 build needs a runtime shader capture or decoder that the ARM32 builder does not yet support')
     if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): vk_shaders.py translates the shaders instead of the NVN shader chain')
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
@@ -4699,7 +4715,7 @@ def _main(args, cleanup):
         ios = sh
         say('shaderless program: no game shader library')
     elif gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
-        cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk') if vkcap else None
+        cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk', arm32_deps=arm32_deps) if vkcap else None
         ios = build_vk_shaders(py, repo, [rfs.source(game), game / 'ExeFS/main'] + ([cap] if cap else []), sh, env, logs, g, mac=mac, provisional=bool(provisional or derived or ALLOW_DAMAGED), dlc_roms=dlc_roms)
     elif gfx == 'gl':   # the GLSL sources in the packed version's archives and in its main (the game compiles them at run time; the host finds each by the hash of its text), and a capture of those it puts together
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'gl') if glcap else None
@@ -4769,6 +4785,7 @@ def _main(args, cleanup):
     jit = not arm32 and uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
+    program_runtime_env = {}
     if arm32:
         from pack_arm32_app import runtime_env
         try:
@@ -4778,6 +4795,12 @@ def _main(args, cleanup):
             raise BuildError(str(e)) from e
         # The launcher uses the first assignment. Keep the override file's order and force the host architecture.
         selector = 'DM_ARM32=1\n'
+        # Only architecture-specific defaults belong to the child row. Common
+        # settings remain in the parent app's environment and survive switches.
+        program_runtime_env = dict(line.split('=', 1) for line in defaults.splitlines())
+        for line in reversed(overrides.splitlines()):
+            k, eq, v = line.strip().partition('=')
+            if eq and k in program_runtime_env and k != 'DM_ARM32': program_runtime_env[k] = v
         arm32_env_file = work / 'arm32-env.txt'
         atomic_text(arm32_env_file, selector + overrides + defaults.removeprefix(selector))
         env_file = str(arm32_env_file)
@@ -4797,11 +4820,17 @@ def _main(args, cleanup):
             say('multi-program application: discovered sibling program(s) ' + ', '.join(f'{i} ({d["tid"]:016X})' for i, d in discovered.items()))
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
-            rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
+            rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx, 'arm32': arm32, 'runtime_env': program_runtime_env, 'arm32_deps': arm32_deps}
         programs = {} if arm32 else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
-        host, font = mac_host(py, repo, work, env, logs, g, arm32_modules=patched if arm32 else None, arm32_deps=arm32_deps)
+        arm32_children = {n: r for n, r in programs.items() if r.get('arm32')}
+        if arm32_children:
+            deps = {r['arm32_deps'] for r in arm32_children.values()}
+            if len(deps) != 1: raise BuildError('ARM32 children must share the same runtime dependencies')
+            arm32_deps = deps.pop()
+        host, font = mac_host(py, repo, work, env, logs, g, arm32_modules=patched if arm32 else None, arm32_deps=arm32_deps,
+                              arm32_programs={n: r['patched'] for n, r in arm32_children.items()})
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
         prebake = PREBAKE if args.prebake is None else args.prebake
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,

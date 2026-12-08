@@ -1773,6 +1773,36 @@ class MacApp(Base):
                 else: nsp.PROG.set.assert_called_with(step='launcher and host (clones of the game files)')
         self.assertEqual(len(packs), 2)   # pack_app owns the reuse decision and sidecar key
 
+    def test_combined_arm32_host_validates_each_child_with_its_program_index(self):
+        t = self.tmp; g = game.Game(self.src)
+        host, deps, modules = t / 'dmhost-arm32', t / 'deps', t / 'patched-arm32'
+        font = t / 'font'; font.mkdir(); (font / 'korean.ttf').touch()
+        (t / 'font.key').touch()
+        with mock.patch.object(nsp, 'build_mac_arm32_host', return_value=host) as arm, \
+             mock.patch.object(nsp, 'build_mac_host') as native, mock.patch.object(nsp, 'run') as run, \
+             mock.patch.object(nsp, 'fingerprint', return_value='key'), mock.patch.object(nsp, 'reused', return_value=True):
+            self.assertEqual(nsp.mac_host(sys.executable, REPO, t, {}, t, g, arm32_deps=deps,
+                                          arm32_programs={3: modules}), (host, font))
+        arm.assert_called_once_with(REPO, t, {}, t, g, deps)
+        native.assert_not_called()
+        run.assert_called_once_with([host, modules], t / 'validate_arm32_p3.log',
+                                    env={'DM_PROGRAM': '3', 'DM_ARM32': '1', 'DM_ARM32_VALIDATE_ONLY': '1'})
+
+    def test_mac_app_passes_child_runtime_metadata_without_selecting_arm32_parent(self):
+        t = self.tmp; out = t / 'Game.app'; g = game.Game(self.src)
+        (out / 'Contents/MacOS').mkdir(parents=True)
+        (out / 'Contents/MacOS/dmhost').touch()
+        r = {k: t / k for k in ('patched', 'romfs', 'msl', 'tables', 'html')}
+        r.update(gfx='vulkan', arm32=True, runtime_env={'DM_ARM32': '1', 'DM_ARM32_DIRECT_MEMORY': '1'})
+        with mock.patch.object(nsp, 'run') as run:
+            nsp.mac_app(sys.executable, REPO, out, TID, t, self.ex, t / 'patched', t / 'host', t / 'font', t / 'shader', None, 'vulkan', 'en-US',
+                        g, 'Game', '1.0.0', 'org.nxnative.test', None, '', {}, t, programs={3: r})
+        cmd = run.call_args.args[0]
+        self.assertNotIn('--arm32', cmd)
+        row = cmd[cmd.index('--program') + 1].split('\t')
+        self.assertEqual(row, ['3', *(str(r[k]) for k in ('patched', 'romfs', 'msl', 'tables', 'html')),
+                               'arm32', 'DM_ARM32=1', 'DM_ARM32_DIRECT_MEMORY=1'])
+
 
 class GlslcCapture(Base):
     def test_the_capture_boot_presses_a(self):   # Crash Team Racing Nitro-Fueled compiles its run-time programs only after its title screen has had a button press
@@ -1818,6 +1848,33 @@ class GlslcCapture(Base):
         with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
             with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
                 nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
+
+
+class Arm32VulkanCapture(Base):
+    def test_capture_uses_arm32_host_and_rejects_incomplete_crash(self):
+        key = '0123456789abcdef'
+        work, deps, logs, patched = (self.tmp / n for n in ('work', 'deps', 'logs', 'patched'))
+        logs.mkdir(); host = work / 'tools/dmhost-arm32'
+        inherited = dict.fromkeys(('DM_ARM32_VALIDATE_ONLY', 'DM_WINDOW', 'DM_CTL', 'DM_KBD', 'DM_KEYS'), '1')
+        def boot(binary, modules, env, rd, log, secs, done, **kw):
+            self.assertEqual((binary, modules), (host, patched))
+            self.assertEqual((env['DM_ARM32'], env['DM_AUDIO'], env['DM_KEYS']), ('1', '0', ''))
+            self.assertFalse({'DM_ARM32_VALIDATE_ONLY', 'DM_WINDOW', 'DM_CTL', 'DM_KBD'} & env.keys())
+            self.assertEqual(Path(env['DM_SAVE']), rd / 'save')
+            (Path(env['DM_VK_CAPTURE']) / (key + '.spv')).write_bytes(b'fixture')
+            log.write_text('fixture')
+            return 1
+        with mock.patch.object(nsp, 'build_mac_arm32_host', return_value=host) as build, \
+             mock.patch.object(nsp, 'build_mac_host') as native, mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+            with self.assertRaisesRegex(nsp.BuildError, 'ARM32 vk shader capture stopped before completion'):
+                nsp.capture_shaders(REPO, self.ex, patched, work, inherited, logs, game.Game(self.src), 'vk', arm32_deps=deps)
+            self.assertFalse((self.ex / 'vk_capture').exists())
+            (self.src / 'vk_capture.tsv').write_text(key + '\n')
+            captured = nsp.capture_shaders(REPO, self.ex, patched, work, inherited, logs, game.Game(self.src), 'vk', arm32_deps=deps)
+            self.assertEqual(captured, self.ex / 'vk_capture')
+            self.assertEqual(nsp.capture_done(captured, 'vk'), {key})
+        self.assertEqual(build.call_count, 2)
+        native.assert_not_called()
 
 
 class GlslcCacheCoverage(Base):

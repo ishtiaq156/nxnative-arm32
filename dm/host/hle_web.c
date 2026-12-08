@@ -66,7 +66,9 @@ __attribute__((weak)) void front_web_shot(const char *path) { (void)path; }
 #endif
 
 // One page at a time, as the applet. state: 0 none, 1 started (loading or loaded, hidden), 2 shown, 3 ended (the exit event is signalled, WaitForExit takes the result)
-static _Alignas(16) uint8_t g_ev_web[0x100];
+static _Alignas(16) uint8_t g_ev_web_native[0x100];
+// The foreign guest supplies SDK-compatible, process-lifetime event storage.
+static void *g_ev_web = g_ev_web_native;
 static pthread_mutex_t g_web_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_web_cv = PTHREAD_COND_INITIALIZER;
 static int g_web_state, g_web_real, g_web_held;   // g_web_real: a web view shows the page (0: the stand-in); g_web_held: the page holds the input
@@ -153,8 +155,19 @@ HLE_FORCE("_ZN2nn3web17OfflineWebSession8FinalizeEv", "offline HTML session: a p
 HLE_FORCE("_ZN2nn3web17OfflineWebSession5StartEPPNS_2os15SystemEventTypeERKNS0_22ShowOfflineHtmlPageArgE", "start an offline HTML page in the host's web view (the stand-in without the page)",
           Result, h_webs_Start, void *s, void **ev, const uint8_t *arg) {
     (void)s;
+    g_ev_web = g_ev_web_native;
     hle_bind_system_event(g_ev_web, 0); hle_clear_system_event(g_ev_web);
     if (ev) *ev = g_ev_web;
+    web_start(arg, 0);
+    return RES_OK;
+}
+// Use the same applet and web view, but create the SystemEvent in the foreign
+// SDK's own address space; never return a native pointer to a 32-bit guest.
+HLE_FORCE("dm_arm32_web_start", "offline HTML session with guest-backed event", Result, h_webs_StartForeign,
+          void *s, void *event, const uint8_t *arg) {
+    (void)s;
+    g_ev_web = event;
+    hle_bind_system_event(g_ev_web, 0); hle_clear_system_event(g_ev_web);
     web_start(arg, 0);
     return RES_OK;
 }

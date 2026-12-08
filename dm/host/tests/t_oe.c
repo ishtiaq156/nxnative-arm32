@@ -168,7 +168,35 @@ static void lang_checks(void) {
     unsetenv("DM_LANG"); unsetenv("DM_CONTROL_NACP"); unsetenv("DM_ROMFS");
     unlink(nacp); unlink(other); rmdir(dir);
 }
+static void launch_parameter_checks(void) {
+    char path[] = "/tmp/t_oe_launch.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { CHECK(0, "launch parameter: create scratch file"); return; }
+    ssize_t written = write(fd, "test payload", 12);
+    int closed = close(fd);
+    CHECK(written == 12 && !closed, "launch parameter: write scratch payload");
+    for (int arm32 = 0; arm32 <= 1; arm32++) {
+        fflush(stdout);
+        pid_t child = fork();
+        if (!child) {
+            setenv("DM_LAUNCH_PARAM", path, 1);
+            unsigned (*pop)(size_t *, uint8_t *, size_t) = arm32 ? h_oe_PopLaunchParam32 : h_oe_PopLaunchParam;
+            uint8_t prefix[4];
+            size_t size = 99;
+            int ok = pop(&size, prefix, sizeof prefix) && size == (arm32 ? 12 : 4) && !memcmp(prefix, "test", 4);
+            size = 99;
+            ok = ok && !pop(&size, prefix, sizeof prefix) && size == (arm32 ? 99 : 0);
+            _exit(ok ? 0 : 1);
+        }
+        int status;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+              arm32 ? "ARM32 launch parameter returns the full length once" : "native launch parameter returns the copied length once");
+    }
+    unlink(path);
+}
+
 int main(void) {
+    launch_parameter_checks();
     unsetenv("DM_OE_SCRIPT"); reset();
     CHECK(h_oe_InactivityMode() == 0 && !h_oe_InactivityExtQ(), "inactivity extension starts disabled");
     h_oe_InactivityExtSafe(1);

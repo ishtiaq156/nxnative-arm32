@@ -19,7 +19,9 @@ add_executable(nx_arm32_compile compile.cpp)
 target_include_directories(nx_arm32_compile PRIVATE "${BOOST_ROOT}")
 target_link_libraries(nx_arm32_compile PRIVATE dynarmic merry::oaknut fmt::fmt merry::mcl tsl::robin_map)
 add_library(nx_arm32_runtime STATIC runtime.cpp)
-target_include_directories(nx_arm32_runtime PRIVATE "${BOOST_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/../../gfx/nvn/include")
+target_include_directories(nx_arm32_runtime PRIVATE "${BOOST_ROOT}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../gfx/nvn/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/vulkan-headers/include")
 target_link_libraries(nx_arm32_runtime PUBLIC dynarmic merry::mcl fmt::fmt merry::oaknut tsl::robin_map)
 add_executable(nx_arm32_cli cli.cpp)
 target_link_libraries(nx_arm32_cli PRIVATE nx_arm32_runtime)

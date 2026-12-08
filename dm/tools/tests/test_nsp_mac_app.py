@@ -696,6 +696,51 @@ class PackReuse(unittest.TestCase):
         self.assertEqual((msl_dir / 'p1/msl/k.metallib').read_bytes(), b'lib')
         self.assertIn('DM_MSL_DIR=@C@/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/p1', (res / 'dm/programs.tsv').read_text())
 
+    def test_mixed_program_pack_uses_arm32_modules_and_child_only_environment(self):
+        t = self.tmp
+        patched = t / 'arm32'; patched.mkdir()
+        for name in ('main.a32obj', 'main.image', 'main.npdm', 'modules.tsv', 'runtime-provenance.json'):
+            (patched / name).write_bytes(b'fixture')
+        # A stale native rewrite in the directory must never be selected.
+        (patched / 'main.patched.bin').write_bytes(b'wrong architecture')
+        native = ['1', *(str(t / d) for d in ('patched', 'romfs', 'msl', 'profile', 'html'))]
+        arm32 = ['3', str(patched), *(str(t / d) for d in ('romfs', 'msl', 'profile', 'html')),
+                 'arm32', 'DM_ARM32_DIRECT_MEMORY=1', 'DM_ARM32=1']
+        self.args.program = ['\t'.join(native), '\t'.join(arm32)]
+        self.pack()
+        c = Path(self.args.out) / 'Contents'; dm = c / 'Resources/dm'
+        self.assertTrue((dm / 'main.patched.bin').is_file())
+        self.assertTrue((dm / 'p1/main.patched.bin').is_file())
+        self.assertTrue((dm / 'p3/main.a32obj').is_file())
+        self.assertTrue((dm / 'p3/main.image').is_file())
+        self.assertTrue((dm / 'p3/modules.tsv').is_file())
+        self.assertTrue((dm / 'p3/runtime-provenance.json').is_file())
+        self.assertFalse((dm / 'p3/main.patched.bin').exists())
+        self.assertTrue((c / 'PlugIns/GameData3.bundle/Contents/Resources/p3/romfs/marker').is_file())
+        self.assertTrue((c / 'PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/p3/msl/k.metallib').is_file())
+        rows = {row.split('\t')[0]: row.split('\t')[1:] for row in (dm / 'programs.tsv').read_text().splitlines() if not row.startswith('#')}
+        self.assertEqual(set(rows), {'0', '1', '3'})
+        for n in ('0', '1'):
+            self.assertFalse(any(k.startswith('DM_ARM32') for k in rows[n]))
+        self.assertIn('DM_PROGRAM=3', rows['3'])
+        self.assertIn('DM_ARM32=1', rows['3'])
+        self.assertIn('DM_ARM32_DIRECT_MEMORY=1', rows['3'])
+        self.assertIn('arg=@R@/dm/p3', rows['3'])
+        self.assertNotIn('DMArm32', plistlib.loads((c / 'Info.plist').read_bytes()))
+        self.assertNotIn('DM_ARM32', (dm / 'env.txt').read_text())
+        self.assertIn('reused (inputs unchanged)', self.pack())
+        # Runtime metadata participates in the pack key, but does not invalidate the signed data bundles.
+        arm32[-2] = 'DM_ARM32_DIRECT_MEMORY=0'
+        self.args.program[-1] = '\t'.join(arm32)
+        self.assertNotIn('reused (inputs unchanged)', self.pack())
+        self.assertIn('DM_ARM32_DIRECT_MEMORY=0', (dm / 'programs.tsv').read_text())
+
+    def test_mixed_child_rejects_reserved_or_invalid_runtime_settings(self):
+        row = ['3', 'patched', 'romfs', 'msl', 'tables', 'html', 'arm32']
+        for setting in ('DM_SAVE=/tmp', 'DM_PROGRAM=0', 'DM_ARM32=0', 'DM_ARM32_VALIDATE_ONLY=1', 'DM_ARM32_DIRECT_MEMORY=1\nDM_SAVE=/tmp'):
+            with self.subTest(setting=setting), self.assertRaises(SystemExit):
+                pack_app.program_inputs('\t'.join(row + [setting]))
+
     def test_program_shader_bundle_reuses_canonical_image_name(self):
         library = self.tmp / 'b-abcdef012345'
         shutil.copytree(self.tmp / 'msl', library)
