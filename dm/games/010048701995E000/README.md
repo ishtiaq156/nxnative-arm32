@@ -12,4 +12,4 @@ Follow the [ARM32 build guide](../../tools/arm32/README.md) using the base NSP. 
 
 ## Mac verification
 
-The provisional Apple silicon Mac build at `e5790b38c` reached gameplay, committed a save and exited cleanly. The game used its native 30 FPS timing. Save reload and gameplay on the registered build are pending. Other game builds and iOS remain unverified.
+The provisional Apple silicon Mac build at `e5790b38c` reached gameplay, committed a save and exited cleanly. The game used its native 30 FPS timing. The registered build at `88c3a2df9` loaded the existing save and reached gameplay. Its log reported iCloud in sync and a clean exit with no `[RED]` lines. Other game builds and iOS remain unverified.
