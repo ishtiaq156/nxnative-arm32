@@ -2931,6 +2931,22 @@ pop {{r4, pc}}''', mutate=data)
                 self.assertIn('authored CPU boost invoked', r.stderr)
 
     @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
+    def test_inactivity_extension_uses_the_native_policy(self):
+        r = self.callback_fixture('_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb', """push {r4, lr}
+movw r4, #0x820
+movt r4, #0x800
+mov r0, #1
+ldr ip, [r4]
+blx ip
+mov r0, #0
+ldr ip, [r4]
+blx ip
+pop {r4, pc}""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('authored inactivity extension 1\n', r.stderr)
+        self.assertIn('authored inactivity extension 0\n', r.stderr)
+
+    @unittest.skipUnless(CALLBACK_HOST, 'authored callback host required')
     def test_two_scalar_service_arguments(self):
         r = self.callback_fixture('_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi', 'push {lr}\nmov r0, #7\nmov r1, #9\nmovw r3, #0x820\nmovt r3, #0x800\nldr r3, [r3]\nblx r3\npop {pc}')
         self.assertEqual(r.returncode, 0, r.stderr)
