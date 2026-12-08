@@ -248,6 +248,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [LEGO Star Wars: The Skywalker Saga](010042D00D900000/README.md) | `010042D00D900000` | 1.10.0 | 12.3.6 | Traveller's Tales' engine | NVN | [60 fps target](010042D00D900000/README.md#frame-rate) |
 | [LEGO Voyagers](01005B901F8EE000/README.md) | `01005B901F8EE000` | 1.1.0 (Mac opening verified) | 18.3.2 | Unity 2022.3.52f1 IL2CPP, FMOD | NVN | — |
 | [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN | — |
+| [LIMBO](01009C8009026000/README.md) | `01009C8009026000` | 1.0.3 (Mac opening verified) | 14.3.1 | Playdead's engine, Wwise | OpenGL | — |
 | [Little Nightmares](01002FC00412C000/README.md) | `01002FC00412C000` | 1.0.4 (Mac tested) | 3.5.1 | Unreal Engine 4 | NVN | — |
 | [Little Nightmares II](010097100EDD6000/README.md) | `010097100EDD6000` | 1.4 (Mac tested) | 10.4.1 | Unreal Engine 4.24, Wwise | NVN | [60 fps target](010097100EDD6000/README.md#frame-rate) |
 | [Little Nightmares III](010066101A55A000/README.md) | `010066101A55A000` | 1.2.2 (Mac opening verified) | 20.5.27 | Unreal Engine 4.27.2, Wwise | NVN | [60 fps target](010066101A55A000/README.md#frame-rate) |
@@ -411,6 +412,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [SONIC FORCES (01001270012B6000)](01001270012B6000/README.md) | `01001270012B6000` | 1.1.0 (Mac boot only) | 1.5.0 | Hedgehog Engine 2, Havok, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps target](01001270012B6000/README.md#frame-rate) |
 | [Sonic Frontiers](01004AD014BF0000/README.md) | `01004AD014BF0000` | 1.4.1 | 13.3.2 | Hedgehog Engine 2, CRIWARE | NVN | [60 fps target](01004AD014BF0000/README.md#frame-rate) |
 | [Sonic Frontiers Definitive Edition](0400921025B32000/README.md) | `0400921025B32000` | v65536 (Switch 2) | 21.4.1 (Ounce) | Hedgehog Engine 2, CRIWARE | NVN2 | — |
+| [SONIC PICO PARK](0100A1A029580000/README.md) | `0100A1A029580000` | 1.0.1a (Mac opening verified) | 22.2.8 | Unity 6.3 IL2CPP, FMOD | NVN | — |
 | [Sonic Racing: CrossWorlds](01006E001823C000/README.md) | `01006E001823C000` | 1.41 | 18.3.1 | Unreal Engine 5, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps patch (one-player races)](01006E001823C000/README.md#frame-rate) |
 | [Sonic Superstars](01008F701C074000/README.md) | `01008F701C074000` | 1.1.8 | 16.2.0 | Unity 2021.3.25f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [SONIC X SHADOW GENERATIONS](01005EA01C0FC000/README.md) | `01005EA01C0FC000` | v131072 (Shadow 1.10, Sonic 1.01) | 17.5.3 | Hedgehog Engine 2 / Hedgehog Engine, CRIWARE | NVN | [60 fps target](01005EA01C0FC000/README.md#frame-rate), <!-- frame-rate-note --> [60 fps mode in Sonic](01005EA01C0FC001/README.md#frame-rate) |
